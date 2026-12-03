@@ -91,7 +91,7 @@ async function copyText(text, parent) {
   }
 }
 
-export async function openWheel({ getValue, setValue, getLayout = () => ({}), setLayout = () => {}, getFolder = () => "*", setFolder = () => {}, fetcher = fetch, title = "LoRA 轮盘 · LoRA Wheel" }) {
+export async function openWheel({ getValue, setValue, getLayout = () => ({}), setLayout = () => {}, getFolder = () => "*", setFolder = () => {}, fetcher = fetch, title = "LoRA 轮盘 · LoRA Wheel", subtitle = "LOCAL LIBRARY / LORA WHEEL" }) {
   activeDialog?.close();
   loadStyle();
   const controller = new AbortController();
@@ -100,7 +100,7 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
   const previousFocus = document.activeElement;
   const heading = el("header", "rl-header");
   const titleBox = el("div");
-  titleBox.append(el("small", "rl-eyebrow", "LOCAL LIBRARY / LORA WHEEL"), el("h2", "", title));
+  titleBox.append(el("small", "rl-eyebrow", subtitle), el("h2", "", title));
   const folder = el("select", "rl-folder");
   folder.setAttribute("aria-label", "LoRA 子文件夹");
   folder.append(new Option("全部文件夹", "*"));

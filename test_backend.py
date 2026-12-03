@@ -199,6 +199,41 @@ class BackendTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 radial.parse_selection(invalid)
 
+    def test_moss_mode_switch_and_bypass_chain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a_path = Path(tmp) / "a.safetensors"; a_path.touch()
+            b_path = Path(tmp) / "b.safetensors"; b_path.touch()
+            folder.get_filename_list = lambda _: ["a.safetensors", "b.safetensors"]
+            folder.get_full_path_or_raise = lambda _, name: str(Path(tmp) / name)
+            mode_spec = radial.RadialLoraStack.INPUT_TYPES()["optional"]["moss_mode"]
+            self.assertEqual(mode_spec[0], "BOOLEAN")
+            self.assertFalse(mode_spec[1]["default"])
+            self.assertEqual(mode_spec[1]["label_off"], "Anima (原生)")
+            self.assertEqual(mode_spec[1]["label_on"], "MOSS (Bypass)")
+
+            stack = radial.RadialLoraStack()
+            self.assertEqual(stack.apply("m0", "[]", "c0", moss_mode=True), ("m0", "c0"))
+            selection = json.dumps([{"name": "a.safetensors", "strength_model": 0.75}, {"name": "b.safetensors", "strength_model": 0.35}])
+            self.assertNotEqual(
+                radial.RadialLoraStack.IS_CHANGED(selection, moss_mode=False),
+                radial.RadialLoraStack.IS_CHANGED(selection, moss_mode=True),
+            )
+            native.NODE_CLASS_MAPPINGS = {}
+            with self.assertRaises(ValueError):
+                stack.apply("m0", selection, "c0", moss_mode=True)
+
+            moss_loader = Mock()
+            moss_loader.return_value.patch.side_effect = [("mm1",), ("mm2",)]
+            native.NODE_CLASS_MAPPINGS = {"MOSSLoRA": moss_loader}
+            try:
+                self.assertEqual(stack.apply("m0", selection, "c0", moss_mode=True), ("mm2", "c0"))
+                self.assertEqual(moss_loader.return_value.patch.call_args_list[0].args, ("m0", "a.safetensors", 0.75))
+                self.assertEqual(moss_loader.return_value.patch.call_args_list[0].kwargs, {"bypass": True})
+                self.assertEqual(moss_loader.return_value.patch.call_args_list[1].args, ("mm1", "b.safetensors", 0.35))
+                self.assertEqual(moss_loader.return_value.patch.call_args_list[1].kwargs, {"bypass": True})
+            finally:
+                del native.NODE_CLASS_MAPPINGS
+
     def test_metadata_and_covers(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "test.safetensors"

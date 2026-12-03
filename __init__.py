@@ -454,12 +454,29 @@ def parse_selection(value):
 class RadialLoraStack:
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"model": ("MODEL",), "selection": ("RADIAL_LORA_SELECTION", {"default": "[]"})}, "optional": {"clip": ("CLIP",)}}
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "selection": ("RADIAL_LORA_SELECTION", {"default": "[]"}),
+            },
+            "optional": {
+                "clip": ("CLIP",),
+                "moss_mode": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "label_on": "MOSS (Bypass)",
+                        "label_off": "Anima (原生)",
+                        "tooltip": "关闭：Anima / 通用模型（使用 ComfyUI 原生加载器）；开启：MOSS-Image（调用 comfyui-moss-toolkit 的 Bypass 模式，保护 INT8 底模精度）。",
+                    },
+                ),
+            },
+        }
 
     RETURN_TYPES = ("MODEL", "CLIP")
     FUNCTION = "apply"
     CATEGORY = "loaders/LoRA"
-    DESCRIPTION = "Open the radial wheel to equip LoRAs. Applied in selection order using the native loader. Empty selection passes through. CLIP is optional for model-only workflows."
+    DESCRIPTION = "Open the radial wheel to equip LoRAs. Supports Anima/native loading or MOSS-Image Bypass mode via comfyui-moss-toolkit. Empty selection passes through. CLIP is optional for model-only workflows."
 
     @classmethod
     def VALIDATE_INPUTS(cls, selection):
@@ -471,10 +488,24 @@ class RadialLoraStack:
 
     @classmethod
     def IS_CHANGED(cls, selection, **kwargs):
-        return [(item["name"], lora_path(item["name"]).stat().st_mtime_ns) for item in parse_selection(selection)]
+        return (
+            bool(kwargs.get("moss_mode", False)),
+            [(item["name"], lora_path(item["name"]).stat().st_mtime_ns) for item in parse_selection(selection)],
+        )
 
-    def apply(self, model, selection, clip=None):
-        for item in parse_selection(selection):
+    def apply(self, model, selection, clip=None, moss_mode=False):
+        selected = parse_selection(selection)
+        if not selected:
+            return model, clip
+        if moss_mode:
+            moss_cls = getattr(nodes, "NODE_CLASS_MAPPINGS", {}).get("MOSSLoRA")
+            if moss_cls is None:
+                raise ValueError("MOSS (Bypass) 模式需要安装 comfyui-moss-toolkit（未找到 MOSSLoRA 节点）。若使用 BF16 底模，请切回 Anima (原生) 模式。")
+            moss_loader = moss_cls()
+            for item in selected:
+                (model,) = moss_loader.patch(model, item["name"], item["strength_model"], bypass=True)
+            return model, clip
+        for item in selected:
             model, clip = nodes.LoraLoader().load_lora(model, clip, item["name"], item["strength_model"], item["strength_clip"] if clip is not None else 0)
         return model, clip
 

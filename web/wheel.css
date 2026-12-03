@@ -59,8 +59,17 @@
 .rl-header-actions { display:flex; gap:10px; align-items:center; }
 .rl-folder { max-width:200px; border:1px solid #465252; border-radius:7px; padding:8px; background:#182724; color:#e5edeb; font:inherit; }
 .rl-node { width:100%; min-height:64px; color:#e0f3e8; font:12px system-ui; overflow:auto; box-sizing:border-box; padding:3px; }
-.rl-node .rl-launch { display:block; height:32px; min-height:32px; flex-shrink:0; box-sizing:border-box; line-height:18px; font-size:11px; }
-.rl-node-empty { padding:7px 2px; color:#a4b9ad; font-size:10px; white-space:nowrap; }
+.rl-node-bar { display:flex; align-items:center; gap:5px; }
+.rl-node .rl-launch { display:block; flex:1; min-width:0; height:32px; min-height:32px; box-sizing:border-box; line-height:18px; font-size:11px; padding:0 8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.rl-mode-switch { display:inline-flex; align-items:center; flex-shrink:0; height:32px; padding:2px; gap:2px; border:1px solid #536664; border-radius:8px; background:#14201d; cursor:pointer; box-sizing:border-box; }
+.rl-mode-seg { padding:0 7px; height:26px; line-height:26px; border-radius:5px; font:600 10px/26px system-ui; color:#8ba197; transition:background 140ms,color 140ms; }
+.rl-mode-anima.is-active { background:#2a5c4c; color:#e7fff3; }
+.rl-mode-moss.is-active { background:#6b4b18; color:#ffe6ad; }
+.rl-node.is-moss .rl-launch { border-color:#7d6233; background:#332818; color:#ffefc7; }
+.rl-node.is-moss .rl-mode-switch { border-color:#7d6233; background:#1f180e; }
+.rl-node.is-moss .rl-node-row { background:#2d2518; border-color:#7d623366; }
+.rl-node.is-moss .rl-node-empty { color:#d2bc8c; }
+.rl-node-empty { padding:7px 2px; color:#a4b9ad; font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .rl-node-row { display:grid; grid-template-columns:minmax(0,1fr); gap:2px; padding:4px; margin-top:4px; background:#20302b; border:1px solid #45605166; border-radius:6px; box-sizing:border-box; height:60px; }
 .rl-node-name { grid-column:1/-1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 @media(prefers-reduced-motion:reduce) { .rl-top,.rl-content,.rl-press,.rl-edge { transition:none; } }
