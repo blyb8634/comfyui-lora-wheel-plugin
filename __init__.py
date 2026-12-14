@@ -275,6 +275,32 @@ def cover_thumbnail(source):
             temporary.unlink(missing_ok=True)
 
 
+def _triggers_from_tag_frequency(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(parsed, dict):
+        return []
+    counts = {}
+    for bucket in parsed.values():
+        if not isinstance(bucket, dict):
+            continue
+        for tag, count in bucket.items():
+            if not isinstance(tag, str):
+                continue
+            cleaned = tag.strip()
+            if not cleaned:
+                continue
+            counts[cleaned] = counts.get(cleaned, 0) + (count if isinstance(count, (int, float)) else 1)
+    # Only extract clean, concise trigger tags (skip full-sentence caption datasets).
+    if not counts or len(counts) > 5 or any(len(tag) > 40 or "\n" in tag for tag in counts):
+        return []
+    return [tag for tag, _ in sorted(counts.items(), key=lambda item: (-item[1], item[0]))]
+
+
 def metadata(path):
     meta = {}
     if path.suffix.lower() == ".safetensors":
@@ -304,6 +330,8 @@ def metadata(path):
         trigger = meta.get("ss_trigger_words") or meta.get("trigger_words") or meta.get("activation text")
         if trigger:
             words = [str(trigger)]
+        else:
+            words = _triggers_from_tag_frequency(meta.get("ss_tag_frequency"))
     return {
         "base_model": str(sidecar.get("baseModel") or version.get("baseModel") or model_info.get("baseModel") or civitai.get("baseModel") or rgthree.get("baseModel") or meta.get("ss_base_model_version") or meta.get("modelspec.architecture") or "未知"),
         "trigger_words": [str(word)[:500] for word in words[:32]],
@@ -337,10 +365,14 @@ async def identify_civitai(request):
         raise web.HTTPUnsupportedMediaType()
     try:
         data = await request.json()
-        if not isinstance(data, dict) or type(data.get("refresh", False)) is not bool:
+        if not isinstance(data, dict) or type(data.get("refresh", False)) is not bool or type(data.get("details", True)) is not bool:
             raise ValueError("查询参数无效")
         path = lora_path(data.get("name"))
-        result = await asyncio.wait_for(civitai.lookup(path, PATH_CONFIG.parent / "civitai", data.get("refresh", False)), 90)
+        details = data.get("details", True)
+        if details:
+            result = await asyncio.wait_for(civitai.lookup(path, PATH_CONFIG.parent / "civitai", data.get("refresh", False)), 90)
+        else:
+            result = await asyncio.wait_for(civitai.lookup(path, PATH_CONFIG.parent / "civitai", data.get("refresh", False), details=False), 90)
         return web.json_response(result)
     except civitai.LookupError as error:
         return web.json_response({"error": str(error), "code": error.code}, status=error.status)

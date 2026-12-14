@@ -279,6 +279,54 @@ class TestCivitai(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["sha256"], digest)
         mocked.assert_awaited_once_with(ANY, "model-versions/by-hash/" + digest)
 
+    async def test_quick_lookup_returns_triggers_and_details_reuses_partial(self):
+        version = {"id": 7, "modelId": 42, "name": "v1", "trainedWords": ["chill_style"], "model": {"name": "Chill"}}
+        model = {"id": 42, "name": "Chill Full", "description": "Full desc", "creator": {"username": "author"}, "modelVersions": [version, {"id": 8, "name": "v2", "trainedWords": []}]}
+        with patch.object(civitai, "fetch_json", new=AsyncMock(side_effect=[version])) as quick_fetch:
+            quick = await civitai.lookup(self.model, self.cache, details=False)
+        self.assertTrue(quick["found"])
+        self.assertTrue(quick["details_pending"])
+        self.assertEqual(quick["versions"][0]["trigger_words"], ["chill_style"])
+        quick_fetch.assert_awaited_once()
+
+        with patch.object(civitai, "fetch_json", new=AsyncMock(side_effect=[model])) as detail_fetch:
+            full = await civitai.lookup(self.model, self.cache, details=True)
+        self.assertTrue(full["found"])
+        self.assertNotIn("details_pending", full)
+        self.assertEqual(full["creator"], "author")
+        self.assertEqual(len(full["versions"]), 2)
+        detail_fetch.assert_awaited_once_with(ANY, "models/42")
+
+    async def test_cache_hit_bypasses_concurrency_limit(self):
+        cached_model = self.root / "cached.safetensors"
+        cached_model.write_bytes(b"cached-model")
+        version = {"id": 9, "modelId": 99, "name": "v1", "trainedWords": ["tok"]}
+        model = {"id": 99, "name": "Cached", "description": ""}
+        with patch.object(civitai, "fetch_json", new=AsyncMock(side_effect=[version, model])):
+            await civitai.lookup(cached_model, self.cache)
+
+        slow_paths = [self.root / f"slow{i}.safetensors" for i in range(2)]
+        for idx, p in enumerate(slow_paths):
+            p.write_bytes(f"slow-{idx}".encode())
+        two_started, release = asyncio.Event(), asyncio.Event()
+        started = 0
+
+        async def slow(*args):
+            nonlocal started
+            started += 1
+            if started == 2:
+                two_started.set()
+            await release.wait()
+            return None
+
+        with patch.object(civitai, "fetch_json", new=AsyncMock(side_effect=slow)):
+            tasks = [asyncio.create_task(civitai.lookup(p, self.cache)) for p in slow_paths]
+            await asyncio.wait_for(two_started.wait(), 1)
+            hit = await asyncio.wait_for(civitai.lookup(cached_model, self.cache), 0.5)
+            self.assertTrue(hit["cached"])
+            release.set()
+            await asyncio.gather(*tasks)
+
 
 class TestFetchJson(unittest.IsolatedAsyncioTestCase):
     class Response:

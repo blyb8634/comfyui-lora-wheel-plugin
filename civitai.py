@@ -16,8 +16,11 @@ DEFAULT_SITE = "https://civitai.red"
 _site = DEFAULT_SITE
 MAX_RESPONSE = 4 * 1024 * 1024
 LOOKUP_STATES = WeakKeyDictionary()
+SESSIONS = WeakKeyDictionary()
 RATE_LIMIT_UNTIL = 0.0
 RATE_LIMIT_SECONDS = 30
+FOUND_TTL_SECONDS = 30 * 86400
+MISSING_TTL_SECONDS = 3600
 
 
 def set_site(value):
@@ -163,7 +166,25 @@ def write_cache(path, value):
             os.unlink(temporary)
 
 
+def _get_session():
+    loop = asyncio.get_running_loop()
+    session = SESSIONS.get(loop)
+    if session is None or session.closed:
+        timeout = aiohttp.ClientTimeout(total=25, connect=10)
+        connector = aiohttp.TCPConnector(limit=8, ttl_dns_cache=300)
+        session = aiohttp.ClientSession(
+            timeout=timeout,
+            connector=connector,
+            trust_env=True,
+            headers={"Accept": "application/json", "User-Agent": "ComfyUI-Radial-LoRA/0.1"},
+        )
+        SESSIONS[loop] = session
+    return session
+
+
 async def fetch_json(session, route):
+    if session is None:
+        session = _get_session()
     try:
         async with session.get(api(route), allow_redirects=False) as response:
             if response.status == 404:
@@ -246,17 +267,29 @@ def resited(result):
     return {**result, "url": resite(result.get("url")), "versions": versions}
 
 
-async def _lookup(path, cache_path, refresh, limit):
+def _load_cache_entry(path, cache_path):
+    stamp = signature(path)
+    cached = read_cache(cache_path)
+    digest = cached.get("sha256", "")
+    same_file = cached.get("signature") == stamp and isinstance(digest, str) and len(digest) == 64 and all(char in "0123456789abcdef" for char in digest)
+    result = resited(cached.get("result"))
+    fetched = cached.get("fetched_at")
+    partial = bool(cached.get("partial", False))
+    ttl = FOUND_TTL_SECONDS if isinstance(result, dict) and result.get("found") else MISSING_TTL_SECONDS
+    fresh = same_file and isinstance(result, dict) and isinstance(fetched, (int, float)) and 0 <= time.time() - fetched < ttl
+    stale = {**result, "cached": True, "fetched_at": fetched} if same_file and isinstance(result, dict) and isinstance(fetched, (int, float)) else None
+    return stamp, digest, same_file, result, fetched, partial, fresh, stale
+
+
+async def _lookup(path, cache_path, refresh, limit, details=True):
+    # Cache hits return immediately without waiting behind active hash/network slots.
+    stamp, digest, same_file, result, fetched, partial, fresh, stale = await asyncio.to_thread(_load_cache_entry, path, cache_path)
+    if fresh and not refresh and (not details or not partial):
+        return stale
+
     async with limit:
-        stamp = signature(path)
-        cached = await asyncio.to_thread(read_cache, cache_path)
-        digest = cached.get("sha256", "")
-        same_file = cached.get("signature") == stamp and isinstance(digest, str) and len(digest) == 64 and all(char in "0123456789abcdef" for char in digest)
-        result = resited(cached.get("result"))
-        ttl = 86400 if isinstance(result, dict) and result.get("found") else 3600
-        fetched = cached.get("fetched_at")
-        stale = {**result, "cached": True, "fetched_at": fetched} if same_file and isinstance(result, dict) and isinstance(fetched, (int, float)) else None
-        if same_file and not refresh and isinstance(result, dict) and isinstance(fetched, (int, float)) and 0 <= time.time() - fetched < ttl:
+        stamp, digest, same_file, result, fetched, partial, fresh, stale = await asyncio.to_thread(_load_cache_entry, path, cache_path)
+        if fresh and not refresh and (not details or not partial):
             return stale
         if time.monotonic() < RATE_LIMIT_UNTIL:
             if stale is not None:
@@ -270,17 +303,29 @@ async def _lookup(path, cache_path, refresh, limit):
                 stamp, digest = await asyncio.to_thread(fingerprint, path)
         else:
             sidecar = False
-        timeout = aiohttp.ClientTimeout(total=25, connect=10)
-        async with aiohttp.ClientSession(timeout=timeout, trust_env=True, headers={"Accept": "application/json", "User-Agent": "ComfyUI-Radial-LoRA/0.1"}) as session:
-            async def get(route):
-                global RATE_LIMIT_UNTIL
-                try:
-                    return await fetch_json(session, route)
-                except LookupError as error:
-                    if error.status == 429:
-                        RATE_LIMIT_UNTIL = time.monotonic() + RATE_LIMIT_SECONDS
-                    raise
 
+        async def get(route):
+            global RATE_LIMIT_UNTIL
+            try:
+                return await fetch_json(None, route)
+            except LookupError as error:
+                if error.status == 429:
+                    RATE_LIMIT_UNTIL = time.monotonic() + RATE_LIMIT_SECONDS
+                raise
+
+        reuse_partial = (
+            details and not refresh and fresh and partial
+            and isinstance(result, dict) and result.get("found")
+            and isinstance(result.get("model_id"), int)
+            and isinstance(result.get("versions"), list) and len(result["versions"]) > 0
+        )
+
+        if reuse_partial:
+            model_id = result["model_id"]
+            matched = result["versions"][0]
+            summary_name = result.get("model_name", "")
+            version = None
+        else:
             try:
                 version = await get("model-versions/by-hash/" + digest)
                 if version is None and sidecar:
@@ -292,11 +337,28 @@ async def _lookup(path, cache_path, refresh, limit):
                 if stale is not None and error.status in (429, 502, 504) and signature(path) == stamp:
                     return stale
                 raise
-            if version is None:
-                result = {"found": False, "sha256": digest, "message": "未找到对应模型"}
-            else:
+
+        if not reuse_partial and version is None:
+            result = {"found": False, "sha256": digest, "message": "未找到对应模型"}
+            is_partial = False
+        else:
+            if not reuse_partial:
                 model_id = positive_id(version.get("modelId"))
                 matched = version_info(version, model_id)
+                summary = version.get("model")
+                summary_name = text(summary.get("name") if isinstance(summary, dict) else "", 200)
+            if not details:
+                result = {
+                    "found": True, "sha256": digest, "model_id": model_id,
+                    "model_name": summary_name,
+                    "description": "",
+                    "creator": "",
+                    "matched_version_id": matched["id"], "versions": [matched],
+                    "url": matched["url"], "warning": "",
+                    "details_pending": True,
+                }
+                is_partial = True
+            else:
                 warning = ""
                 try:
                     model = await get(f"models/{model_id}")
@@ -305,7 +367,7 @@ async def _lookup(path, cache_path, refresh, limit):
                     elif model.get("id") != model_id:
                         raise LookupError("Civitai 模型详情标识不匹配")
                 except LookupError as error:
-                    if stale is not None and error.status in (429, 502, 504) and signature(path) == stamp:
+                    if stale is not None and not partial and error.status in (429, 502, 504) and signature(path) == stamp:
                         return stale
                     model = None
                     warning = f"版本已匹配，完整介绍和其他版本暂未获取：{error}"
@@ -318,37 +380,40 @@ async def _lookup(path, cache_path, refresh, limit):
                         if isinstance(item, dict) and type(item.get("id")) is int and item["id"] > 0 and item["id"] not in seen:
                             versions.append(version_info(item, model_id))
                             seen.add(item["id"])
-                summary = version.get("model")
                 result = {
                     "found": True, "sha256": digest, "model_id": model_id,
-                    "model_name": text(model.get("name") or (summary.get("name") if isinstance(summary, dict) else ""), 200),
+                    "model_name": text(model.get("name") or summary_name, 200),
                     "description": text(model.get("description")),
                     "creator": text((model.get("creator") or {}).get("username"), 200) if isinstance(model.get("creator"), dict) else "",
                     "matched_version_id": matched["id"], "versions": versions,
                     "url": matched["url"], "warning": warning,
                 }
+                is_partial = False
         if signature(path) != stamp:
             raise LookupError("查询期间模型文件发生变化，请重试", 409, "file_changed")
         fetched = time.time()
         try:
-            await asyncio.to_thread(write_cache, cache_path, {"schema": 2, "signature": stamp, "sha256": digest, "fetched_at": fetched, "result": result})
+            cache_payload = {"schema": 2, "signature": stamp, "sha256": digest, "fetched_at": fetched, "result": result}
+            if is_partial:
+                cache_payload["partial"] = True
+            await asyncio.to_thread(write_cache, cache_path, cache_payload)
         except OSError:
             result = {**result, "cache_warning": "查询成功，但本地缓存无法写入。"}
         return {**result, "cached": False, "fetched_at": fetched}
 
 
-async def lookup(path, cache_dir, refresh=False):
+async def lookup(path, cache_dir, refresh=False, details=True):
     path = Path(path).resolve()
     cache_path = Path(cache_dir).resolve() / (hashlib.sha256(str(path).encode()).hexdigest() + ".json")
     loop = asyncio.get_running_loop()
     limit, pending = LOOKUP_STATES.setdefault(loop, (asyncio.Semaphore(2), {}))
-    key = (path, cache_path, refresh)
+    key = (path, cache_path, refresh, details)
     task = pending.get(key)
     if task is not None and task.done():
         pending.pop(key, None)
         task = None
     if task is None:
-        task = asyncio.create_task(_lookup(path, cache_path, refresh, limit))
+        task = asyncio.create_task(_lookup(path, cache_path, refresh, limit, details))
         pending[key] = task
 
         def complete(done):

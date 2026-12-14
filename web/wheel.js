@@ -39,6 +39,8 @@ export function strengthControl(title, value, onChange) {
   return group;
 }
 let activeDialog;
+const sessionMetadata = new Map();
+const sessionOnline = new Map();
 export function loadStyle() {
   if (document.querySelector("link[data-radial-lora]")) return;
   const link = document.createElement("link");
@@ -129,7 +131,9 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
   dialog.showModal();
   try { localStorage.removeItem('radial-lora:civitai-token'); } catch { /* Storage may be disabled. */ }
   let entries = [], page = 0, current = null, infoToken = 0, editing = false, pendingName = "";
-  const coverIndices = new Map(), metadata = new Map(), online = new Map();
+  const coverIndices = new Map();
+  const metadata = fetcher === fetch ? sessionMetadata : new Map();
+  const online = fetcher === fetch ? sessionOnline : new Map();
   const translations = new Map();
   const galleryIndices = new Map();
   let queryTimer;
@@ -215,20 +219,41 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
       const state = online.get(item.name) || {};
       if (state.pending) return;
       online.set(item.name, { ...state, pending: true, error: '' });
+      let data = null;
       try {
         const response = await fetcher('/radial-lora/civitai', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: item.name, refresh }), signal: controller.signal,
+          body: JSON.stringify({ name: item.name, refresh, details: refresh }), signal: controller.signal,
         });
         if (response.status === 404) throw new Error('查询接口未加载，请重启现有 ComfyUI 后重试');
-        const data = await response.json();
+        data = await response.json();
         if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
-        online.set(item.name, { data, version: state.version });
+        online.set(item.name, { data, version: state.version, detailsLoading: Boolean(data?.details_pending) });
       } catch (error) {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted) {
+          if (state.data || state.error) online.set(item.name, { ...state, pending: false });
+          else online.delete(item.name);
+          return;
+        }
         online.set(item.name, { ...state, pending: false, error: error.message });
       }
       if (current?.name === item.name && dialog.isConnected) showInfo(item);
+      if (data?.details_pending && !controller.signal.aborted) {
+        try {
+          const response = await fetcher('/radial-lora/civitai', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: item.name, refresh: false, details: true }), signal: controller.signal,
+          });
+          if (!response.ok) return;
+          const full = await response.json();
+          const latest = online.get(item.name) || {};
+          online.set(item.name, { data: full, version: latest.version });
+          if (current?.name === item.name && dialog.isConnected) showInfo(item);
+        } catch {
+          const latest = online.get(item.name);
+          if (latest) online.set(item.name, { ...latest, detailsLoading: false });
+        }
+      }
   }
   function showOnline(item, target, detail) {
     const state = online.get(item.name) || {};
