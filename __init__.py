@@ -28,6 +28,7 @@ SITE_CONFIG = PATH_CONFIG.parent / "site.json"
 _owned_paths = []
 _extra_paths = []
 _path_lock = asyncio.Lock()
+_custom_triggers_lock = asyncio.Lock()
 _thumbnail_slots = asyncio.Semaphore(3)
 MAX_COVER_BYTES = 256 * 1024 * 1024
 MAX_COVER_PIXELS = 180_000_000
@@ -174,6 +175,115 @@ def read_json(path):
         except (ValueError, OSError):
             pass
     return {}
+
+
+def _custom_triggers_file():
+    return PATH_CONFIG.parent / "custom_triggers.json"
+
+
+def _normalize_lora_key(name):
+    return str(name).replace("\\", "/")
+
+
+def validate_custom_triggers(blocks):
+    if not isinstance(blocks, list) or len(blocks) > 20:
+        raise ValueError("最多添加 20 个自定义触发词区域")
+    cleaned = []
+    for item in blocks:
+        if not isinstance(item, dict):
+            raise ValueError("自定义触发词区域格式无效")
+        label = item.get("label", "")
+        text = item.get("text", "")
+        if not isinstance(label, str):
+            raise ValueError("区域标签必须是文本")
+        if not isinstance(text, str):
+            raise ValueError("触发词内容必须是文本")
+        label = label.strip()
+        text = text.strip()
+        if len(label) > 60:
+            raise ValueError("区域标签最多 60 字")
+        if len(text) > 4000:
+            raise ValueError("单个区域触发词最多 4000 字")
+        cleaned.append({"label": label, "text": text})
+    return cleaned
+
+
+def read_custom_triggers_map():
+    return read_json(_custom_triggers_file())
+
+
+def get_custom_triggers(name):
+    data = read_custom_triggers_map()
+    key = _normalize_lora_key(name)
+    raw = data.get(key)
+    if not isinstance(raw, list):
+        raw = data.get(name)
+    if not isinstance(raw, list):
+        return []
+    blocks = []
+    for item in raw[:20]:
+        if not isinstance(item, dict):
+            continue
+        label = item.get("label", "")
+        text = item.get("text", "")
+        blocks.append({
+            "label": label.strip()[:60] if isinstance(label, str) else "",
+            "text": text.strip()[:4000] if isinstance(text, str) else "",
+        })
+    return blocks
+
+
+def save_custom_triggers(name, blocks):
+    cleaned = validate_custom_triggers(blocks)
+    target = _custom_triggers_file()
+    data = read_custom_triggers_map()
+    key = _normalize_lora_key(name)
+    if key != name:
+        data.pop(name, None)
+    if any(block["label"] or block["text"] for block in cleaned):
+        data[key] = cleaned
+    else:
+        data.pop(key, None)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, suffix=".tmp", delete=False) as stream:
+            temporary = stream.name
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+        os.replace(temporary, target)
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.unlink(temporary)
+    return cleaned
+
+
+def resolve_lora_triggers(name, path):
+    custom_words = [block["text"].strip() for block in get_custom_triggers(name) if block.get("text", "").strip()]
+    if custom_words:
+        return {"name": name, "source": "custom", "triggers": custom_words}
+
+    cache_path = PATH_CONFIG.parent / "civitai" / (hashlib.sha256(str(path.resolve()).encode()).hexdigest() + ".json")
+    cached = civitai.read_cache(cache_path)
+    result = cached.get("result")
+    if isinstance(result, dict) and result.get("found"):
+        versions = result.get("versions")
+        if isinstance(versions, list) and versions:
+            matched_id = result.get("matched_version_id")
+            version = next((item for item in versions if isinstance(item, dict) and item.get("id") == matched_id), None)
+            if version is None:
+                version = versions[0] if isinstance(versions[0], dict) else None
+            if isinstance(version, dict):
+                raw_words = version.get("trigger_words")
+                if isinstance(raw_words, list):
+                    civitai_words = [word.strip() for word in raw_words if isinstance(word, str) and word.strip()]
+                    if civitai_words:
+                        return {"name": name, "source": "civitai", "triggers": civitai_words}
+
+    local_words = [word.strip() for word in metadata(path).get("trigger_words", []) if isinstance(word, str) and word.strip()]
+    if local_words:
+        return {"name": name, "source": "local", "triggers": local_words}
+
+    return {"name": name, "source": "none", "triggers": []}
 
 
 _cover_listing = {}
@@ -436,10 +546,60 @@ async def translate_description(request):
 @PromptServer.instance.routes.get("/radial-lora/info")
 async def get_info(request):
     try:
-        path = lora_path(request.query.get("name"))
-        return web.json_response(await asyncio.to_thread(metadata, path))
+        name = request.query.get("name")
+        path = lora_path(name)
+        info = await asyncio.to_thread(metadata, path)
+        custom = await asyncio.to_thread(get_custom_triggers, name)
+        return web.json_response({**info, "custom_triggers": custom})
     except (ValueError, OSError):
         raise web.HTTPNotFound()
+
+
+@PromptServer.instance.routes.get("/radial-lora/custom-triggers")
+async def get_custom_triggers_route(request):
+    try:
+        name = request.query.get("name")
+        lora_path(name)
+        blocks = await asyncio.to_thread(get_custom_triggers, name)
+        return web.json_response({"name": name, "blocks": blocks})
+    except (ValueError, OSError):
+        raise web.HTTPNotFound()
+
+
+@PromptServer.instance.routes.post("/radial-lora/custom-triggers")
+async def set_custom_triggers(request):
+    require_same_origin(request)
+    if request.content_type != "application/json":
+        raise web.HTTPUnsupportedMediaType()
+    try:
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise ValueError("请求格式无效")
+        name = data.get("name")
+        lora_path(name)
+        blocks = validate_custom_triggers(data.get("blocks"))
+        async with _custom_triggers_lock:
+            saved = await asyncio.to_thread(save_custom_triggers, name, blocks)
+        return web.json_response({"name": name, "blocks": saved})
+    except (ValueError, OSError) as error:
+        return web.json_response({"error": str(error)}, status=400)
+
+
+@PromptServer.instance.routes.post("/radial-lora/triggers")
+async def get_triggers_batch(request):
+    require_same_origin(request)
+    if request.content_type != "application/json":
+        raise web.HTTPUnsupportedMediaType()
+    try:
+        data = await request.json()
+        names = data.get("names") if isinstance(data, dict) else None
+        if not isinstance(names, list) or len(names) > 32:
+            raise ValueError("每次最多查询 32 个 LoRA 触发词")
+        targets = [(name, lora_path(name)) for name in names]
+        items = await asyncio.to_thread(lambda: [resolve_lora_triggers(name, path) for name, path in targets])
+        return web.json_response({"items": items})
+    except (ValueError, OSError) as error:
+        return web.json_response({"error": str(error)}, status=400)
 
 
 @PromptServer.instance.routes.get("/radial-lora/thumbnail")
@@ -480,6 +640,10 @@ def parse_selection(value):
             if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not math.isfinite(strength) or not -100 <= strength <= 100:
                 raise ValueError("LoRA strengths must be finite numbers between -100 and 100")
             item[key] = float(strength)
+        enabled = item.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError("LoRA enabled flag must be boolean")
+        item["enabled"] = enabled
     return selected
 
 
@@ -522,22 +686,23 @@ class RadialLoraStack:
     def IS_CHANGED(cls, selection, **kwargs):
         return (
             bool(kwargs.get("moss_mode", False)),
-            [(item["name"], lora_path(item["name"]).stat().st_mtime_ns) for item in parse_selection(selection)],
+            [(item["name"], item["enabled"], lora_path(item["name"]).stat().st_mtime_ns) for item in parse_selection(selection)],
         )
 
     def apply(self, model, selection, clip=None, moss_mode=False):
         selected = parse_selection(selection)
-        if not selected:
+        active = [item for item in selected if item.get("enabled", True)]
+        if not active:
             return model, clip
         if moss_mode:
             moss_cls = getattr(nodes, "NODE_CLASS_MAPPINGS", {}).get("MOSSLoRA")
             if moss_cls is None:
                 raise ValueError("MOSS (Bypass) 模式需要安装 comfyui-moss-toolkit（未找到 MOSSLoRA 节点）。若使用 BF16 底模，请切回 Anima (原生) 模式。")
             moss_loader = moss_cls()
-            for item in selected:
+            for item in active:
                 (model,) = moss_loader.patch(model, item["name"], item["strength_model"], bypass=True)
             return model, clip
-        for item in selected:
+        for item in active:
             model, clip = nodes.LoraLoader().load_lora(model, clip, item["name"], item["strength_model"], item["strength_clip"] if clip is not None else 0)
         return model, clip
 

@@ -37,7 +37,15 @@ const assert = require('node:assert/strict');
         if (catalogError) return route.fulfill({ status: 503, body: 'unavailable' });
         data = 'abcdefghijkl'.split('').map(name => ({ name, title: name, cover_count: name === 'a' ? 1 : 0, size_bytes: 100 }));
       }
-      else if (url.includes('/info?')) data = { base_model: 'test', trigger_words: ['local'], metadata: {} };
+      else if (url.includes('/info?')) data = { base_model: 'test', trigger_words: ['local'], metadata: {}, custom_triggers: [] };
+      else if (url.includes('/custom-triggers')) {
+        if (route.request().method() === 'POST') {
+          const payload = route.request().postDataJSON();
+          return route.fulfill({ json: { name: payload.name, blocks: payload.blocks || [] } });
+        }
+        return route.fulfill({ json: { name: 'a', blocks: [] } });
+      }
+      else if (url.endsWith('/triggers')) return route.fulfill({ json: { items: [] } });
       else if (url.includes('/thumbnail?')) return route.fulfill(brokenCover ? { status: 422, json: { error: '封面图片损坏' } } : { contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/MXYAAAAASUVORK5CYII=', 'base64') });
       else if (url.endsWith('/translate')) {
         translationRequests.push(route.request().postDataJSON());

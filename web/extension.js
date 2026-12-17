@@ -1,6 +1,6 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { openWheel, loadStyle, strengthControl, updateAppearance } from "./wheel.js";
+import { openWheel, loadStyle, strengthControl, updateAppearance, copyText, joinTriggers } from "./wheel.js";
 
 loadStyle();
 let pathsReady = false;
@@ -55,6 +55,41 @@ async function syncPaths(value) {
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
   return data;
+}
+function flashNodeButton(btn, label = "✓") {
+  if (!btn || !btn.isConnected) return;
+  if (btn.dataset.rlOrigText === undefined) btn.dataset.rlOrigText = btn.textContent;
+  clearTimeout(btn._rlTimer);
+  btn.textContent = label;
+  btn.classList.add("is-copied");
+  btn._rlTimer = setTimeout(() => {
+    btn.classList.remove("is-copied");
+    if (btn.dataset.rlOrigText !== undefined) btn.textContent = btn.dataset.rlOrigText;
+  }, 1200);
+}
+async function copyLoraTriggers(names, sourceButton) {
+  if (!names.length) return;
+  try {
+    const response = await api.fetchApi("/radial-lora/triggers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ names }),
+    });
+    if (response.status === 404) throw new Error("触发词接口未加载，请先重启 ComfyUI");
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    const allWords = (data.items || []).flatMap(item => item.triggers || []);
+    const joined = joinTriggers(allWords);
+    if (!joined) {
+      app.extensionManager?.toast?.add?.({ severity: "info", summary: "暂无触发词", detail: "所选 LoRA 暂无自定义、Civitai 或本地触发词，可在轮盘中自行添加。", life: 3500 });
+      return;
+    }
+    await copyText(joined, document.body);
+    flashNodeButton(sourceButton, "✓");
+    app.extensionManager?.toast?.add?.({ severity: "success", summary: "已复制触发词", detail: joined.length > 80 ? `${joined.slice(0, 80)}…` : joined, life: 2500 });
+  } catch (error) {
+    app.extensionManager?.toast?.add?.({ severity: "error", summary: "复制触发词失败", detail: error.message, life: 5000 });
+  }
 }
 app.registerExtension({
   name: "local.radial-lora",
@@ -127,6 +162,12 @@ app.registerExtension({
         const button = document.createElement("button");
         button.type = "button";
         button.className = "rl-launch";
+        const copyAllBtn = document.createElement("button");
+        copyAllBtn.type = "button";
+        copyAllBtn.className = "rl-copy-all";
+        copyAllBtn.textContent = "复制词";
+        copyAllBtn.title = "一键复制全部已启用 LoRA 的触发词（优先自定义词）";
+        copyAllBtn.setAttribute("aria-label", copyAllBtn.title);
         const modeSwitch = document.createElement("button");
         modeSwitch.type = "button";
         modeSwitch.className = "rl-mode-switch";
@@ -139,7 +180,7 @@ app.registerExtension({
         mossSeg.className = "rl-mode-seg rl-mode-moss";
         mossSeg.textContent = "MOSS";
         modeSwitch.append(animaSeg, mossSeg);
-        bar.append(button, modeSwitch);
+        bar.append(button, copyAllBtn, modeSwitch);
         const container = document.createElement("div");
         container.className = "rl-node";
         const rows = document.createElement("div");
@@ -206,31 +247,60 @@ app.registerExtension({
           node.graph?.afterChange();
           node.setDirtyCanvas(true, true);
         }
+        copyAllBtn.addEventListener("click", () => {
+          try {
+            const names = JSON.parse(value).filter(item => item.enabled !== false).map(item => item.name);
+            copyLoraTriggers(names, copyAllBtn);
+          } catch { /* Ignore invalid JSON until repaired. */ }
+        });
         function label() {
           rows.replaceChildren();
           try {
             const selected = JSON.parse(value);
             rowCount = selected.length;
-            button.textContent = `◉ 打开轮盘 · 已搭载 ${rowCount}`;
+            const enabledCount = selected.filter(item => item.enabled !== false).length;
+            button.textContent = enabledCount < rowCount
+              ? `◉ 打开轮盘 · 启用 ${enabledCount}/${rowCount}`
+              : `◉ 打开轮盘 · 已搭载 ${rowCount}`;
+            copyAllBtn.disabled = enabledCount === 0;
             if (!rowCount) {
               const empty = document.createElement("div");
               empty.className = "rl-node-empty";
               rows.append(empty);
             }
             for (const item of selected) {
+              const isEnabled = item.enabled !== false;
               const row = document.createElement("div");
-              row.className = "rl-node-row";
+              row.className = `rl-node-row${isEnabled ? "" : " is-muted"}`;
+              const toggleBtn = document.createElement("button");
+              toggleBtn.type = "button";
+              toggleBtn.className = `rl-row-toggle${isEnabled ? " is-enabled" : ""}`;
+              toggleBtn.setAttribute("role", "switch");
+              toggleBtn.setAttribute("aria-checked", String(isEnabled));
+              toggleBtn.title = isEnabled ? `点击停用 ${item.name}（保留权重）` : `点击启用 ${item.name}`;
+              toggleBtn.setAttribute("aria-label", toggleBtn.title);
+              toggleBtn.addEventListener("click", () => {
+                const next = JSON.parse(value), target = next.find(entry => entry.name === item.name);
+                if (target) { target.enabled = !(target.enabled !== false); commit(JSON.stringify(next)); }
+              });
               const name = document.createElement("div");
               name.className = "rl-node-name";
               name.textContent = item.name.replaceAll("\\", "/").split("/").pop().replace(/\.[^.]+$/, "");
               name.title = item.name;
               const header = document.createElement("div");
               header.className = "rl-node-row-header";
+              const rowCopyBtn = document.createElement("button");
+              rowCopyBtn.type = "button";
+              rowCopyBtn.className = "rl-row-copy";
+              rowCopyBtn.textContent = "词";
+              rowCopyBtn.title = `复制 ${item.name} 的触发词`;
+              rowCopyBtn.setAttribute("aria-label", rowCopyBtn.title);
+              rowCopyBtn.addEventListener("click", () => copyLoraTriggers([item.name], rowCopyBtn));
               const remove = document.createElement("button");
               remove.className = "rl-remove"; remove.textContent = "×"; remove.type = "button";
               remove.title = `卸载 ${item.name}`; remove.setAttribute("aria-label", remove.title);
               remove.addEventListener("click", () => commit(JSON.stringify(JSON.parse(value).filter(entry => entry.name !== item.name))));
-              header.append(name, remove); row.append(header);
+              header.append(toggleBtn, name, rowCopyBtn, remove); row.append(header);
               row.append(strengthControl("MODEL", item.strength_model ?? 1, strength => {
                 const next = JSON.parse(value), target = next.find(entry => entry.name === item.name);
                 if (target) { target.strength_model = strength; commit(JSON.stringify(next)); }
@@ -238,7 +308,7 @@ app.registerExtension({
               rows.append(row);
             }
           }
-          catch { button.textContent = "◉ 打开轮盘 · 数据需要修复"; }
+          catch { button.textContent = "◉ 打开轮盘 · 数据需要修复"; copyAllBtn.disabled = true; }
           syncModeUI();
         }
         const widget = node.addDOMWidget(name, "RADIAL_LORA_SELECTION", container, {

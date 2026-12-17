@@ -41,6 +41,7 @@ export function strengthControl(title, value, onChange) {
 let activeDialog;
 const sessionMetadata = new Map();
 const sessionOnline = new Map();
+const sessionCustomTriggers = new Map();
 export function loadStyle() {
   if (document.querySelector("link[data-radial-lora]")) return;
   const link = document.createElement("link");
@@ -78,7 +79,21 @@ export function triggerWords(values) {
   return [...new Set((Array.isArray(values) ? values : [values]).flatMap(value => String(value ?? '').split(/[,，]/)).map(word => word.trim()).filter(Boolean))];
 }
 
-async function copyText(text, parent) {
+export function joinTriggers(values) {
+  const items = [];
+  const seen = new Set();
+  for (const value of Array.isArray(values) ? values : [values]) {
+    const text = String(value ?? '').trim();
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    items.push(text);
+  }
+  if (!items.length) return '';
+  const multiLine = items.some(item => item.includes('\n') || item.length > 80 || item.endsWith('.'));
+  return items.join(multiLine ? '\n' : ', ');
+}
+
+export async function copyText(text, parent = document.body) {
   try {
     if (!navigator.clipboard?.writeText) throw new Error('Clipboard API unavailable');
     await navigator.clipboard.writeText(text);
@@ -116,13 +131,112 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
   const pages = el("span", "rl-page");
   const status = el("div", "rl-status", "正在读取本地 LoRA…");
   status.setAttribute("role", "status");
+  const toast = el("div", "rl-toast");
+  toast.setAttribute("aria-hidden", "true");
   const body = el("div", "rl-body");
   const wheel = svg("svg", { viewBox: "0 0 600 610", class: "rl-wheel", "aria-label": "LoRA 径向轮盘" });
   const info = el("aside", "rl-info");
   body.append(wheel, info);
-  dialog.append(heading, toolbar, body, status);
+  dialog.append(heading, toolbar, body, status, toast);
   document.body.append(dialog);
+  let entries = [], page = 0, current = null, infoToken = 0, editing = false, pendingName = "";
+  const coverIndices = new Map();
+  const metadata = fetcher === fetch ? sessionMetadata : new Map();
+  const online = fetcher === fetch ? sessionOnline : new Map();
+  const customTriggers = fetcher === fetch ? sessionCustomTriggers : new Map();
+  const translations = new Map();
+  const galleryIndices = new Map();
+  const saveTimers = new Map();
+  const saveChains = new Map();
+  const latestBlocks = new Map();
+  let queryTimer, hoverTimer, toastTimer;
+  function showToast(message, isError = false) {
+    if (!dialog.isConnected) return;
+    clearTimeout(toastTimer);
+    toast.textContent = message;
+    toast.classList.toggle('is-error', isError);
+    toast.classList.add('is-visible');
+    toastTimer = setTimeout(() => toast.classList.remove('is-visible'), isError ? 2800 : 1800);
+  }
+  function flashButton(btn, label = '已复制 ✓') {
+    if (!btn || !btn.isConnected) return;
+    if (btn.dataset.rlOrigText === undefined) btn.dataset.rlOrigText = btn.textContent;
+    clearTimeout(btn._rlTimer);
+    btn.textContent = label;
+    btn.classList.add('is-copied');
+    btn._rlTimer = setTimeout(() => {
+      btn.classList.remove('is-copied');
+      if (btn.dataset.rlOrigText !== undefined) btn.textContent = btn.dataset.rlOrigText;
+    }, 1200);
+  }
+  function isEditingInput() {
+    const active = document.activeElement;
+    return Boolean(active && info.contains(active) && /^(INPUT|TEXTAREA)$/.test(active.tagName));
+  }
+  function enqueueSave(name, stateEl = null, { allowAfterClose = false } = {}) {
+    const payload = (latestBlocks.get(name) ?? customTriggers.get(name) ?? []).map(block => ({
+      label: String(block?.label ?? ''),
+      text: String(block?.text ?? ''),
+    }));
+    const prev = saveChains.get(name) || Promise.resolve();
+    const next = prev.catch(() => {}).then(async () => {
+      if (stateEl?.isConnected) {
+        stateEl.classList.remove('rl-online-error');
+        stateEl.textContent = '保存中…';
+      }
+      const response = await fetcher('/radial-lora/custom-triggers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, blocks: payload }),
+        ...(allowAfterClose ? {} : { signal: controller.signal }),
+      });
+      if (response.status === 404) throw new Error('保存接口未加载，请重启 ComfyUI');
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      if (latestBlocks.get(name) === undefined || JSON.stringify(latestBlocks.get(name)) === JSON.stringify(payload)) {
+        const saved = Array.isArray(data.blocks) ? data.blocks : payload;
+        customTriggers.set(name, saved);
+        latestBlocks.set(name, saved);
+      }
+      if (stateEl?.isConnected) {
+        stateEl.classList.remove('rl-online-error');
+        stateEl.textContent = '已自动保存';
+      }
+    }).catch(error => {
+      if (!allowAfterClose && controller.signal.aborted) return;
+      if (stateEl?.isConnected) {
+        stateEl.classList.add('rl-online-error');
+        stateEl.textContent = `保存失败：${error.message}`;
+      }
+    });
+    saveChains.set(name, next);
+    return next;
+  }
+  function scheduleSave(name, stateEl, immediate = false) {
+    clearTimeout(saveTimers.get(name));
+    saveTimers.delete(name);
+    if (immediate) return enqueueSave(name, stateEl);
+    if (stateEl?.isConnected) {
+      stateEl.classList.remove('rl-online-error');
+      stateEl.textContent = '待保存…';
+    }
+    saveTimers.set(name, setTimeout(() => {
+      saveTimers.delete(name);
+      enqueueSave(name, stateEl);
+    }, 450));
+  }
+  function flushPendingSaves(allowAfterClose = false) {
+    for (const [name, timer] of [...saveTimers.entries()]) {
+      clearTimeout(timer);
+      saveTimers.delete(name);
+      enqueueSave(name, null, { allowAfterClose });
+    }
+  }
   dialog.addEventListener("close", () => {
+    clearTimeout(queryTimer);
+    clearTimeout(hoverTimer);
+    clearTimeout(toastTimer);
+    flushPendingSaves(true);
     controller.abort();
     dialog.remove();
     if (activeDialog === dialog) activeDialog = null;
@@ -130,27 +244,34 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
   }, { once: true });
   dialog.showModal();
   try { localStorage.removeItem('radial-lora:civitai-token'); } catch { /* Storage may be disabled. */ }
-  let entries = [], page = 0, current = null, infoToken = 0, editing = false, pendingName = "";
-  const coverIndices = new Map();
-  const metadata = fetcher === fetch ? sessionMetadata : new Map();
-  const online = fetcher === fetch ? sessionOnline : new Map();
-  const translations = new Map();
-  const galleryIndices = new Map();
-  let queryTimer;
-  dialog.addEventListener('close', () => clearTimeout(queryTimer));
-  async function copy(text) {
-    try { await copyText(text, dialog); status.textContent = `已复制：${text}`; }
-    catch (error) { status.textContent = `复制失败：${error.message}`; }
+  async function copy(text, sourceButton = null) {
+    try {
+      await copyText(text, dialog);
+      status.textContent = `已复制：${text}`;
+      showToast('已复制到剪贴板');
+      if (sourceButton) flashButton(sourceButton);
+    }
+    catch (error) {
+      status.textContent = `复制失败：${error.message}`;
+      showToast(`复制失败：${error.message}`, true);
+    }
   }
-  function triggers(values, title = '触发词') {
+  function triggers(values, title = '触发词', onImport = null) {
     const words = triggerWords(values), section = el('div'), heading = el('div', 'rl-trigger-heading');
-    const all = button('复制全部', () => copy(words.join(', ')), `复制全部${title}`);
+    const headingActions = el('div', 'rl-trigger-actions');
+    const all = button('复制全部', () => copy(words.join(', '), all), `复制全部${title}`);
     all.disabled = !words.length;
-    heading.append(el('h4', '', title), all);
+    if (words.length && typeof onImport === 'function') {
+      const importBtn = button('+ 存自定义', () => onImport(words, title), `将${title}导入到自定义触发词区域`);
+      importBtn.classList.add('rl-import-trigger');
+      headingActions.append(importBtn);
+    }
+    headingActions.append(all);
+    heading.append(el('h4', '', title), headingActions);
     const tokens = el('p', 'rl-triggers');
     words.forEach((word, index) => {
       if (index) tokens.append(document.createTextNode(', '));
-      const token = button(word, () => copy(word), `复制：${word}`);
+      const token = button(word, () => copy(word, token), `复制：${word}`);
       token.classList.add('rl-trigger'); tokens.append(token);
     });
     if (!words.length) tokens.textContent = '未提供触发词（不自动推断或写入提示词）';
@@ -237,7 +358,7 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
         }
         online.set(item.name, { ...state, pending: false, error: error.message });
       }
-      if (current?.name === item.name && dialog.isConnected) showInfo(item);
+      if (current?.name === item.name && dialog.isConnected) renderOnlinePanels(item);
       if (data?.details_pending && !controller.signal.aborted) {
         try {
           const response = await fetcher('/radial-lora/civitai', {
@@ -248,14 +369,14 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
           const full = await response.json();
           const latest = online.get(item.name) || {};
           online.set(item.name, { data: full, version: latest.version });
-          if (current?.name === item.name && dialog.isConnected) showInfo(item);
+          if (current?.name === item.name && dialog.isConnected) renderOnlinePanels(item);
         } catch {
           const latest = online.get(item.name);
           if (latest) online.set(item.name, { ...latest, detailsLoading: false });
         }
       }
   }
-  function showOnline(item, target, detail) {
+  function showOnline(item, target, detail, onImport = null) {
     const state = online.get(item.name) || {};
     if (state.error) target.append(el('p', 'rl-online-error', state.error));
     const data = state.data;
@@ -288,10 +409,10 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
     select.value = String(version?.id);
     select.addEventListener('change', () => {
       online.set(item.name, { ...online.get(item.name), version: Number(select.value) });
-      showInfo(item);
+      renderOnlinePanels(item);
     });
     target.append(el('label', 'rl-section-label', '版本'), select);
-    if (version) detail.append(triggers(version.trigger_words, 'Civitai 触发词'),
+    if (version) detail.append(triggers(version.trigger_words, 'Civitai 触发词', onImport),
       translatedDescription(version.description || data.description || '暂无介绍', `${item.name}:${version.id}`, version.description ? '版本介绍' : '模型介绍'));
     return version;
   }
@@ -394,15 +515,17 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
     const items = chosen(), index = items.findIndex(value => value.name === item.name);
     if (index >= 0) items.splice(index, 1);
     else {
-      if (items.length >= 32) { status.textContent = "第一版最多搭载 32 个 LoRA。"; return; }
-      items.push({ name: item.name, strength_model: 1, strength_clip: 1 });
+      if (items.length >= 32) { status.textContent = "第一版最多搭载 32 个 LoRA。"; showToast("第一版最多搭载 32 个 LoRA。", true); return; }
+      items.push({ name: item.name, strength_model: 1, strength_clip: 1, enabled: true });
     }
     commit(items);
     if (current?.name === item.name) updateStrengths(item);
     else showInfo(item);
   }
   function updateStrengths(item) {
-    info.querySelector('.rl-strengths')?.remove();
+    const slot = info.querySelector('.rl-strengths-slot');
+    if (!slot) return;
+    slot.replaceChildren();
     const selected = chosen().find(value => value.name === item.name);
     if (!selected) return;
     const strengths = el('div', 'rl-strengths');
@@ -410,46 +533,171 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
       const next = chosen(), target = next.find(value => value.name === item.name);
       if (target) { target.strength_model = value; commit(next); }
     }));
-    info.insertBefore(strengths, info.querySelector('.rl-online-detail'));
+    slot.append(strengths);
   }
   function updateState() {
     const items = chosen();
+    const enabledCount = items.filter(item => item.enabled !== false).length;
     for (const part of wheel.querySelectorAll("[data-name]")) {
       const index = items.findIndex(item => item.name === part.dataset.name);
+      const selectedItem = index >= 0 ? items[index] : null;
+      const muted = selectedItem ? selectedItem.enabled === false : false;
       part.classList.toggle("is-loaded", index >= 0);
+      part.classList.toggle("is-muted", muted);
       part.setAttribute("aria-pressed", String(index >= 0));
-      part.querySelector(".rl-order").textContent = index >= 0 ? `搭载 ${String(index + 1).padStart(2, "0")}` : "";
+      part.querySelector(".rl-order").textContent = index >= 0 ? (muted ? "已静音" : `搭载 ${String(index + 1).padStart(2, "0")}`) : "";
     }
     const count = wheel.querySelector(".rl-count");
-    if (count) count.textContent = String(items.length).padStart(2, "0");
+    if (count) count.textContent = String(enabledCount).padStart(2, "0");
+    copyMounted.disabled = enabledCount === 0;
     const missing = items.filter(item => !entries.some(entry => entry.name === item.name));
     status.textContent = missing.length ? `警告：${missing.length} 个已搭载文件已缺失` : '';
   }
-  async function showInfo(item) {
-    const previousScroll = current?.name === item.name ? info.scrollTop : 0;
-    if (current?.name !== item.name) {
-      info.classList.add('is-switching');
-      setTimeout(() => info.classList.remove('is-switching'), 180);
+  function syncTextareaHeight(textarea) {
+    textarea.style.height = 'auto';
+    textarea.style.height = `${Math.min(180, Math.max(46, textarea.scrollHeight))}px`;
+  }
+  function renderCustomTriggers(item, { focusLast = false } = {}) {
+    const customSection = info.querySelector('.rl-custom-triggers');
+    if (!customSection || current?.name !== item.name) return;
+    const blocks = (customTriggers.get(item.name) || []).map(b => ({ label: String(b.label ?? ''), text: String(b.text ?? '') }));
+    customTriggers.set(item.name, blocks);
+    latestBlocks.set(item.name, blocks);
+    customSection.replaceChildren();
+    const heading = el('div', 'rl-trigger-heading');
+    const titleWrap = el('div', 'rl-custom-title-wrap');
+    const stateEl = el('small', 'rl-custom-state');
+    titleWrap.append(el('h4', '', '自定义触发词'), stateEl);
+    const headingActions = el('div', 'rl-trigger-actions');
+    const copyAllBtn = button('复制全部', () => {
+      const joined = joinTriggers(blocks.map(b => b.text));
+      if (joined) copy(joined, copyAllBtn);
+    }, '复制全部自定义触发词');
+    const syncCopyAllDisabled = () => {
+      copyAllBtn.disabled = !blocks.some(b => b.text.trim());
+    };
+    syncCopyAllDisabled();
+    const addBtn = button('+ 添加', () => {
+      if (blocks.length >= 20) { showToast('最多添加 20 个自定义区域', true); return; }
+      blocks.push({ label: '', text: '' });
+      customTriggers.set(item.name, blocks);
+      latestBlocks.set(item.name, blocks);
+      renderCustomTriggers(item, { focusLast: true });
+    }, '新增自定义触发词区域');
+    headingActions.append(addBtn, copyAllBtn);
+    heading.append(titleWrap, headingActions);
+    customSection.append(heading);
+    if (!blocks.length) {
+      customSection.append(el('p', 'rl-custom-empty', '暂无自定义区域，点击“+ 添加”记录专属触发词'));
+      return;
     }
-    current = item;
-    const token = ++infoToken;
-    clearTimeout(queryTimer);
-    if (!online.has(item.name)) queryTimer = setTimeout(() => {
-      if (current?.name === item.name && dialog.isConnected) queryOnline(item);
-    }, 300);
-    for (const part of wheel.querySelectorAll("[data-name]")) part.classList.toggle("is-active", part.dataset.name === item.name);
-    info.replaceChildren();
-    const preview = el("div", "rl-preview");
-    const img = el("img");
-    img.alt = item.title;
+    const list = el('div', 'rl-custom-list');
+    let lastTextarea = null;
+    blocks.forEach((block, idx) => {
+      const card = el('div', 'rl-custom-block');
+      const head = el('div', 'rl-custom-block-head');
+      const labelInput = el('input', 'rl-custom-label');
+      labelInput.type = 'text';
+      labelInput.maxLength = 60;
+      labelInput.placeholder = `区域 ${idx + 1} 标签（可选）`;
+      labelInput.value = block.label;
+      labelInput.setAttribute('aria-label', `自定义触发词区域 ${idx + 1} 标签`);
+      const blockCopyBtn = button('复制', () => {
+        const text = block.text.trim();
+        if (text) copy(text, blockCopyBtn);
+      }, '复制该区域触发词');
+      blockCopyBtn.classList.add('rl-custom-copy');
+      blockCopyBtn.disabled = !block.text.trim();
+      const removeBtn = button('×', () => {
+        blocks.splice(idx, 1);
+        customTriggers.set(item.name, blocks);
+        latestBlocks.set(item.name, blocks);
+        renderCustomTriggers(item);
+        const nextState = info.querySelector('.rl-custom-state');
+        scheduleSave(item.name, nextState, true);
+      }, '删除此区域');
+      removeBtn.classList.add('rl-custom-remove');
+      head.append(labelInput, blockCopyBtn, removeBtn);
+      const textInput = el('textarea', 'rl-custom-text');
+      textInput.rows = 2;
+      textInput.maxLength = 4000;
+      textInput.placeholder = '填写触发词或长提示词片段（自动保存）…';
+      textInput.value = block.text;
+      textInput.setAttribute('aria-label', `自定义触发词区域 ${idx + 1} 内容`);
+      lastTextarea = textInput;
+      labelInput.addEventListener('input', () => {
+        block.label = labelInput.value;
+        scheduleSave(item.name, stateEl, false);
+      });
+      labelInput.addEventListener('blur', () => {
+        if (saveTimers.has(item.name)) scheduleSave(item.name, stateEl, true);
+      });
+      textInput.addEventListener('input', () => {
+        block.text = textInput.value;
+        syncTextareaHeight(textInput);
+        blockCopyBtn.disabled = !block.text.trim();
+        syncCopyAllDisabled();
+        scheduleSave(item.name, stateEl, false);
+      });
+      textInput.addEventListener('blur', () => {
+        if (saveTimers.has(item.name)) scheduleSave(item.name, stateEl, true);
+      });
+      card.append(head, textInput);
+      list.append(card);
+      requestAnimationFrame(() => { if (textInput.isConnected) syncTextareaHeight(textInput); });
+    });
+    customSection.append(list);
+    if (focusLast && lastTextarea) requestAnimationFrame(() => lastTextarea.focus());
+  }
+  function appendCustomBlock(item, words, sourceTitle) {
+    const text = joinTriggers(words);
+    if (!text) return;
+    const blocks = (customTriggers.get(item.name) || []).map(b => ({ label: String(b.label ?? ''), text: String(b.text ?? '') }));
+    if (blocks.some(b => b.text.trim() === text)) {
+      showToast('自定义区域已有相同触发词');
+      return;
+    }
+    if (blocks.length >= 20) {
+      showToast('最多添加 20 个自定义区域', true);
+      return;
+    }
+    const label = sourceTitle.replace(/触发词$/, '').trim();
+    blocks.push({ label, text });
+    customTriggers.set(item.name, blocks);
+    latestBlocks.set(item.name, blocks);
+    renderCustomTriggers(item);
+    const stateEl = info.querySelector('.rl-custom-state');
+    scheduleSave(item.name, stateEl, true);
+    showToast('已存入自定义触发词');
+  }
+  function renderLocalTriggers(item) {
+    const localWords = info.querySelector('.rl-local-triggers');
+    if (!localWords || current?.name !== item.name) return;
+    localWords.replaceChildren();
+    const data = metadata.get(item.name);
+    if (!data) return;
+    const state = online.get(item.name);
+    const version = state?.data?.versions?.find(value => value.id === (state.version || state.data.matched_version_id)) || state?.data?.versions?.[0];
+    if (!triggerWords(version?.trigger_words).length && data.trigger_words?.length) {
+      localWords.append(triggers(data.trigger_words, '本地触发词', (words, title) => appendCustomBlock(item, words, title)));
+    }
+  }
+  function renderOnlinePanels(item) {
+    if (current?.name !== item.name) return;
+    const preview = info.querySelector('.rl-preview');
+    const switcher = info.querySelector('.rl-cover-switch');
+    const caption = info.querySelector('.rl-gallery-caption');
+    const identity = info.querySelector('.rl-identity');
+    const onlineDetail = info.querySelector('.rl-online-detail');
+    if (!preview || !switcher || !caption || !identity || !onlineDetail) return;
     const state = online.get(item.name);
     const version = state?.data?.versions?.find(value => value.id === (state.version || state.data.matched_version_id)) || state?.data?.versions?.[0];
     const remote = Array.isArray(version?.images) ? version.images : [];
     const total = item.cover_count + remote.length;
     const galleryKey = `${item.name}:${version?.id || 0}`;
     const label = el('span', 'rl-gallery-label');
-    const switcher = el('div', 'rl-cover-switch');
-    const caption = el('div', 'rl-gallery-caption');
+    const img = el('img');
+    img.alt = item.title;
     const showCover = () => {
       const index = Math.min(galleryIndices.get(galleryKey) || 0, Math.max(0, total - 1));
       galleryIndices.set(galleryKey, index);
@@ -480,10 +728,12 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
           img.onerror = () => { caption.textContent = 'Civitai 封面加载失败，可切换其他图片'; };
           if (image.prompt) {
             const prompt = el('details', 'rl-image-prompt');
-            prompt.append(el('summary', '', '这张官方示例图的提示词'), el('p', '', image.prompt),
-              button('复制提示词', () => copy(image.prompt)));
-            if (image.negative_prompt) prompt.append(el('p', '', `反向提示词：${image.negative_prompt}`),
-              button('复制反向提示词', () => copy(image.negative_prompt)));
+            const copyPromptBtn = button('复制提示词', () => copy(image.prompt, copyPromptBtn));
+            prompt.append(el('summary', '', '这张官方示例图的提示词'), el('p', '', image.prompt), copyPromptBtn);
+            if (image.negative_prompt) {
+              const copyNegBtn = button('复制反向提示词', () => copy(image.negative_prompt, copyNegBtn));
+              prompt.append(el('p', '', `反向提示词：${image.negative_prompt}`), copyNegBtn);
+            }
             caption.append(prompt);
           }
         }
@@ -491,24 +741,52 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
       label.textContent = total ? `${index < item.cover_count ? '本地' : 'Civitai'}封面 · ${index + 1} / ${total}` : '暂无封面';
     };
     const switchCover = delta => { if (total > 1) { galleryIndices.set(galleryKey, ((galleryIndices.get(galleryKey) || 0) + delta + total) % total); showCover(); } };
+    preview._rlSwitchCover = switchCover;
     const previous = button('←', () => switchCover(-1), '上一张封面');
     const nextCover = button('→', () => switchCover(1), '下一张封面');
     previous.disabled = nextCover.disabled = total < 2;
-    switcher.append(previous, label, nextCover);
+    switcher.replaceChildren(previous, label, nextCover);
+    showCover();
+    identity.replaceChildren();
+    onlineDetail.replaceChildren();
+    showOnline(item, identity, onlineDetail, (words, title) => appendCustomBlock(item, words, title));
+    renderLocalTriggers(item);
+  }
+  async function showInfo(item) {
+    const previousScroll = current?.name === item.name ? info.scrollTop : 0;
+    if (current?.name && current.name !== item.name && saveTimers.has(current.name)) {
+      scheduleSave(current.name, null, true);
+    }
+    if (current?.name !== item.name) {
+      info.classList.add('is-switching');
+      setTimeout(() => info.classList.remove('is-switching'), 180);
+    }
+    current = item;
+    const token = ++infoToken;
+    clearTimeout(queryTimer);
+    if (!online.has(item.name)) queryTimer = setTimeout(() => {
+      if (current?.name === item.name && dialog.isConnected) queryOnline(item);
+    }, 300);
+    for (const part of wheel.querySelectorAll("[data-name]")) part.classList.toggle("is-active", part.dataset.name === item.name);
+    info.replaceChildren();
+    const preview = el("div", "rl-preview");
     let startX;
     preview.addEventListener('pointerdown', event => { startX = event.clientX; preview.setPointerCapture(event.pointerId); });
-    preview.addEventListener('pointerup', event => { if (startX !== undefined && Math.abs(event.clientX - startX) > 35) switchCover(event.clientX < startX ? 1 : -1); startX = undefined; });
-    showCover();
+    preview.addEventListener('pointerup', event => { if (startX !== undefined && Math.abs(event.clientX - startX) > 35) preview._rlSwitchCover?.(event.clientX < startX ? 1 : -1); startX = undefined; });
+    const switcher = el('div', 'rl-cover-switch');
+    const caption = el('div', 'rl-gallery-caption');
     const identity = el('div', 'rl-identity');
+    const strengthsSlot = el('div', 'rl-strengths-slot');
+    const customSection = el('section', 'rl-custom-triggers rl-details');
     const onlineDetail = el('section', 'rl-online-detail rl-details');
-    showOnline(item, identity, onlineDetail);
-    info.append(preview, switcher, caption, identity);
     const localWords = el('div', 'rl-local-triggers rl-details');
     const details = el('details', 'rl-details rl-local-details');
     const localInfo = el('div', '', '读取本地信息…');
     details.append(el('summary', '', '本地文件'), localInfo);
-    info.append(onlineDetail, localWords, details);
+    info.append(preview, switcher, caption, identity, strengthsSlot, customSection, onlineDetail, localWords, details);
+    renderOnlinePanels(item);
     updateStrengths(item);
+    renderCustomTriggers(item);
     info.scrollTop = previousScroll;
     try {
       if (!metadata.has(item.name)) {
@@ -520,8 +798,15 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
       const data = metadata.get(item.name);
       localInfo.replaceChildren(el('p', 'rl-filename', item.name), el("p", "", `基础模型：${data.base_model}`),
         el("p", "", `文件大小：${(item.size_bytes / 1024 / 1024).toFixed(1)} MB`));
-      if (!triggerWords(version?.trigger_words).length && data.trigger_words?.length) localWords.append(triggers(data.trigger_words, '本地触发词'));
-      for (const [key, value] of Object.entries(data.metadata)) localInfo.append(el("p", "rl-meta", `${key}: ${value}`));
+      renderLocalTriggers(item);
+      if (!customTriggers.has(item.name) && Array.isArray(data.custom_triggers)) {
+        customTriggers.set(item.name, data.custom_triggers);
+        if (!isEditingInput()) renderCustomTriggers(item);
+      } else if (Array.isArray(data.custom_triggers) && !saveTimers.has(item.name) && !(customTriggers.get(item.name)?.length) && data.custom_triggers.length && !isEditingInput()) {
+        customTriggers.set(item.name, data.custom_triggers);
+        renderCustomTriggers(item);
+      }
+      for (const [key, value] of Object.entries(data.metadata || {})) localInfo.append(el("p", "rl-meta", `${key}: ${value}`));
     } catch (error) { if (token === infoToken) { localInfo.textContent = `本地信息读取失败：${error.message}`; details.open = true; } }
   }
   function render() {
@@ -623,8 +908,15 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
       }
       setImage(cover, item, "href");
       if (!editing) {
-        part.addEventListener("pointerenter", () => { if (current?.name !== item.name) showInfo(item); });
-        part.addEventListener("focus", () => { if (current?.name !== item.name) showInfo(item); });
+        part.addEventListener("pointerenter", () => {
+          clearTimeout(hoverTimer);
+          if (isEditingInput() || current?.name === item.name) return;
+          hoverTimer = setTimeout(() => {
+            if (!editing && !isEditingInput() && current?.name !== item.name && dialog.isConnected) showInfo(item);
+          }, 100);
+        });
+        part.addEventListener("pointerleave", () => clearTimeout(hoverTimer));
+        part.addEventListener("focus", () => { if (!isEditingInput() && current?.name !== item.name) showInfo(item); });
       }
       bindSlot(part, index, item);
     }
@@ -655,7 +947,30 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
     }));
   const clearMounted = button("清空搭载", () => { commit([]); if (current && !editing) showInfo(current); });
   clearMounted.classList.add('rl-clear-mounted');
-  toolbar.append(search, prev, pages, next, edit, editActions, clearMounted);
+  const copyMounted = button("复制已搭载词", async () => {
+    const activeNames = chosen().filter(item => item.enabled !== false).map(item => item.name);
+    if (!activeNames.length) { showToast('当前没有已启用的 LoRA', true); return; }
+    try {
+      copyMounted.disabled = true;
+      const response = await fetcher('/radial-lora/triggers', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ names: activeNames }), signal: controller.signal,
+      });
+      if (response.status === 404) throw new Error('触发词接口未加载，请重启 ComfyUI');
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+      const allWords = (payload.items || []).flatMap(entry => entry.triggers || []);
+      const joined = joinTriggers(allWords);
+      if (!joined) { showToast('已启用 LoRA 暂无触发词'); return; }
+      await copy(joined, copyMounted);
+    } catch (error) {
+      if (!controller.signal.aborted) showToast(`复制失败：${error.message}`, true);
+    } finally {
+      copyMounted.disabled = chosen().filter(item => item.enabled !== false).length === 0;
+    }
+  }, "一键复制全部已启用 LoRA 的触发词");
+  copyMounted.classList.add('rl-copy-mounted');
+  toolbar.append(search, prev, pages, next, edit, editActions, copyMounted, clearMounted);
   search.addEventListener("input", () => { page = 0; render(); });
   folder.addEventListener("change", () => { page = 0; pendingName = ''; setFolder(folder.value); render(); });
   dialog.addEventListener("rl-appearance", () => { if (entries.length) render(); });

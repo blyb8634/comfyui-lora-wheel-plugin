@@ -111,7 +111,7 @@ class BackendTest(unittest.TestCase):
 
     def test_mutating_routes_require_origin(self):
         request = types.SimpleNamespace(headers={}, host='localhost:8188')
-        for route in (radial.set_paths, radial.set_site, radial.identify_civitai, radial.translate_description):
+        for route in (radial.set_paths, radial.set_site, radial.identify_civitai, radial.translate_description, radial.set_custom_triggers, radial.get_triggers_batch):
             with self.subTest(route=route.__name__), self.assertRaises(radial.web.HTTPForbidden):
                 asyncio.run(route(request))
 
@@ -247,6 +247,142 @@ class BackendTest(unittest.TestCase):
             self.assertEqual(data["trigger_words"], ["style token"])
             self.assertEqual(data["base_model"], "Anima")
             self.assertEqual(data["metadata"]["ss_network_dim"], "16")
+
+    def test_custom_triggers_roundtrip_and_info(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = root / "sub" / "a.safetensors"
+            model.parent.mkdir()
+            header = json.dumps({"__metadata__": {}}).encode()
+            model.write_bytes(struct.pack("<Q", len(header)) + header)
+            with patch.object(radial, "PATH_CONFIG", root / "user" / "paths.json"), patch.object(radial, "lora_path", return_value=model):
+                post_req = types.SimpleNamespace(
+                    headers={"Origin": "http://localhost:8188"},
+                    host="localhost:8188",
+                    content_type="application/json",
+                    json=AsyncMock(return_value={
+                        "name": "sub\\a.safetensors",
+                        "blocks": [{"label": " 外貌 ", "text": " silver hair, red eyes \n"}, {"label": "", "text": "glow"}],
+                    }),
+                )
+                saved = asyncio.run(radial.set_custom_triggers(post_req))
+                self.assertEqual(saved.status, 200)
+                self.assertEqual(
+                    json.loads(saved.text)["blocks"],
+                    [{"label": "外貌", "text": "silver hair, red eyes"}, {"label": "", "text": "glow"}],
+                )
+
+                get_req = types.SimpleNamespace(query={"name": "sub/a.safetensors"})
+                fetched = asyncio.run(radial.get_custom_triggers_route(get_req))
+                self.assertEqual(fetched.status, 200)
+                self.assertEqual(len(json.loads(fetched.text)["blocks"]), 2)
+
+                info_res = asyncio.run(radial.get_info(get_req))
+                self.assertEqual(info_res.status, 200)
+                self.assertEqual(
+                    json.loads(info_res.text)["custom_triggers"],
+                    [{"label": "外貌", "text": "silver hair, red eyes"}, {"label": "", "text": "glow"}],
+                )
+
+                for bad_blocks in (
+                    "not-a-list",
+                    [{"label": "x", "text": "y"}] * 21,
+                    [{"label": "x" * 61, "text": "y"}],
+                    [{"label": "x", "text": "y" * 4001}],
+                    [{"label": 123, "text": "y"}],
+                ):
+                    post_req.json = AsyncMock(return_value={"name": "sub/a.safetensors", "blocks": bad_blocks})
+                    self.assertEqual(asyncio.run(radial.set_custom_triggers(post_req)).status, 400)
+
+                post_req.json = AsyncMock(return_value={"name": "sub/a.safetensors", "blocks": [{"label": "  ", "text": ""}]})
+                cleared = asyncio.run(radial.set_custom_triggers(post_req))
+                self.assertEqual(cleared.status, 200)
+                self.assertEqual(radial.read_custom_triggers_map(), {})
+
+    def test_triggers_batch_priority(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            names = ["custom.safetensors", "civitai.safetensors", "local.safetensors", "empty.safetensors"]
+            paths = {}
+            for name in names:
+                p = root / name
+                header = json.dumps({"__metadata__": {}}).encode()
+                p.write_bytes(struct.pack("<Q", len(header)) + header)
+                paths[name] = p
+            paths["custom.safetensors"].with_suffix(".json").write_text(json.dumps({"trainedWords": ["local-ignored"]}))
+            paths["civitai.safetensors"].with_suffix(".json").write_text(json.dumps({"trainedWords": ["local-fallback"]}))
+            paths["local.safetensors"].with_suffix(".json").write_text(json.dumps({"trainedWords": ["local-only"]}))
+
+            with patch.object(radial, "PATH_CONFIG", root / "user" / "paths.json"), patch.object(radial, "lora_path", side_effect=lambda name: paths[name] if name in paths else (_ for _ in ()).throw(ValueError("Unknown local LoRA"))):
+                radial.save_custom_triggers("custom.safetensors", [{"label": "主", "text": "my custom prompt"}])
+                import hashlib
+                civitai_cache = radial.PATH_CONFIG.parent / "civitai" / (hashlib.sha256(str(paths["civitai.safetensors"].resolve()).encode()).hexdigest() + ".json")
+                civitai_cache.parent.mkdir(parents=True, exist_ok=True)
+                civitai_cache.write_text(json.dumps({
+                    "schema": 2,
+                    "result": {
+                        "found": True,
+                        "matched_version_id": 2,
+                        "versions": [
+                            {"id": 1, "trigger_words": ["old"]},
+                            {"id": 2, "trigger_words": ["civitai-v2", "style"]},
+                        ],
+                    },
+                }))
+
+                req = types.SimpleNamespace(
+                    headers={"Origin": "http://localhost:8188"},
+                    host="localhost:8188",
+                    content_type="application/json",
+                    json=AsyncMock(return_value={"names": names}),
+                )
+                res = asyncio.run(radial.get_triggers_batch(req))
+                self.assertEqual(res.status, 200)
+                items = json.loads(res.text)["items"]
+                self.assertEqual(items[0], {"name": "custom.safetensors", "source": "custom", "triggers": ["my custom prompt"]})
+                self.assertEqual(items[1], {"name": "civitai.safetensors", "source": "civitai", "triggers": ["civitai-v2", "style"]})
+                self.assertEqual(items[2], {"name": "local.safetensors", "source": "local", "triggers": ["local-only"]})
+                self.assertEqual(items[3], {"name": "empty.safetensors", "source": "none", "triggers": []})
+
+                req.json = AsyncMock(return_value={"names": ["missing.safetensors"]})
+                self.assertEqual(asyncio.run(radial.get_triggers_batch(req)).status, 400)
+
+    def test_selection_enabled_mute_toggle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a_path = Path(tmp) / "a.safetensors"; a_path.touch()
+            b_path = Path(tmp) / "b.safetensors"; b_path.touch()
+            folder.get_filename_list = lambda _: ["a.safetensors", "b.safetensors"]
+            folder.get_full_path_or_raise = lambda _, name: str(Path(tmp) / name)
+
+            with self.assertRaises(ValueError):
+                radial.parse_selection(json.dumps([{"name": "a.safetensors", "enabled": "yes"}]))
+
+            sel_all = json.dumps([{"name": "a.safetensors", "strength_model": 0.8}, {"name": "b.safetensors", "strength_model": 0.4, "enabled": True}])
+            sel_muted = json.dumps([{"name": "a.safetensors", "strength_model": 0.8, "enabled": False}, {"name": "b.safetensors", "strength_model": 0.4, "enabled": True}])
+            sel_all_muted = json.dumps([{"name": "a.safetensors", "enabled": False}])
+
+            self.assertNotEqual(
+                radial.RadialLoraStack.IS_CHANGED(sel_all, moss_mode=False),
+                radial.RadialLoraStack.IS_CHANGED(sel_muted, moss_mode=False),
+            )
+
+            native.LoraLoader.reset_mock()
+            native.LoraLoader.return_value.load_lora.side_effect = [("m1", "c1")]
+            stack = radial.RadialLoraStack()
+            self.assertEqual(stack.apply("m0", sel_muted, "c0", moss_mode=False), ("m1", "c1"))
+            self.assertEqual(native.LoraLoader.return_value.load_lora.call_count, 1)
+            self.assertEqual(native.LoraLoader.return_value.load_lora.call_args.args, ("m0", "c0", "b.safetensors", 0.4, 1.0))
+
+            moss_loader = Mock()
+            moss_loader.return_value.patch.side_effect = [("mm1",)]
+            native.NODE_CLASS_MAPPINGS = {"MOSSLoRA": moss_loader}
+            try:
+                self.assertEqual(stack.apply("m0", sel_all_muted, "c0", moss_mode=True), ("m0", "c0"))
+                moss_loader.return_value.patch.assert_not_called()
+                self.assertEqual(stack.apply("m0", sel_muted, "c0", moss_mode=True), ("mm1", "c0"))
+                moss_loader.return_value.patch.assert_called_once_with("m0", "b.safetensors", 0.4, bypass=True)
+            finally:
+                del native.NODE_CLASS_MAPPINGS
 
 
 if __name__ == "__main__":
