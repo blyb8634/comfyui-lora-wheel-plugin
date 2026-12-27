@@ -111,7 +111,12 @@ class BackendTest(unittest.TestCase):
 
     def test_mutating_routes_require_origin(self):
         request = types.SimpleNamespace(headers={}, host='localhost:8188')
-        for route in (radial.set_paths, radial.set_site, radial.identify_civitai, radial.translate_description, radial.set_custom_triggers, radial.get_triggers_batch):
+        for route in (
+            radial.set_paths, radial.set_site, radial.identify_civitai, radial.translate_description,
+            radial.set_custom_triggers, radial.get_triggers_batch,
+            radial.save_preset_route, radial.delete_preset_route, radial.set_preset_layout_route,
+            radial.set_preset_cover_route, radial.delete_preset_cover_route,
+        ):
             with self.subTest(route=route.__name__), self.assertRaises(radial.web.HTTPForbidden):
                 asyncio.run(route(request))
 
@@ -199,40 +204,211 @@ class BackendTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 radial.parse_selection(invalid)
 
-    def test_moss_mode_switch_and_bypass_chain(self):
+    def test_auto_detect_moss_quantized_full_and_native(self):
+        class QuantizedTensor:
+            dtype = "torch.int8"
+
+        class FakeWeight:
+            def __init__(self, dtype, floating=True):
+                self.dtype = dtype
+                self._floating = floating
+
+            def is_floating_point(self):
+                return self._floating
+
+        def make_model(is_moss, weight=None):
+            if not is_moss:
+                return types.SimpleNamespace(get_model_object=lambda _: object())
+            layer = types.SimpleNamespace(modules=lambda: [types.SimpleNamespace(weight=weight)])
+            dit = types.SimpleNamespace(video_head_modulation=True, final_norm_video=True, layers=[layer])
+            return types.SimpleNamespace(get_model_object=lambda _: dit)
+
         with tempfile.TemporaryDirectory() as tmp:
             a_path = Path(tmp) / "a.safetensors"; a_path.touch()
             b_path = Path(tmp) / "b.safetensors"; b_path.touch()
             folder.get_filename_list = lambda _: ["a.safetensors", "b.safetensors"]
             folder.get_full_path_or_raise = lambda _, name: str(Path(tmp) / name)
-            mode_spec = radial.RadialLoraStack.INPUT_TYPES()["optional"]["moss_mode"]
-            self.assertEqual(mode_spec[0], "BOOLEAN")
-            self.assertFalse(mode_spec[1]["default"])
-            self.assertEqual(mode_spec[1]["label_off"], "Anima (原生)")
-            self.assertEqual(mode_spec[1]["label_on"], "MOSS (Bypass)")
+            self.assertNotIn("moss_mode", radial.RadialLoraStack.INPUT_TYPES()["optional"])
 
             stack = radial.RadialLoraStack()
-            self.assertEqual(stack.apply("m0", "[]", "c0", moss_mode=True), ("m0", "c0"))
             selection = json.dumps([{"name": "a.safetensors", "strength_model": 0.75}, {"name": "b.safetensors", "strength_model": 0.35}])
-            self.assertNotEqual(
-                radial.RadialLoraStack.IS_CHANGED(selection, moss_mode=False),
-                radial.RadialLoraStack.IS_CHANGED(selection, moss_mode=True),
-            )
+            quant_model = make_model(True, QuantizedTensor())
+            int8_model = make_model(True, FakeWeight("torch.int8", floating=False))
+            fp8_model = make_model(True, FakeWeight("torch.float8_e4m3fn", floating=True))
+            bf16_model = make_model(True, FakeWeight("torch.bfloat16", floating=True))
+            native_model = make_model(False)
+
+            self.assertEqual(stack.apply(quant_model, "[]", "c0"), (quant_model, "c0"))
+
+            # Quantized MOSS requires MOSSLoRA
             native.NODE_CLASS_MAPPINGS = {}
             with self.assertRaises(ValueError):
-                stack.apply("m0", selection, "c0", moss_mode=True)
+                stack.apply(quant_model, selection, "c0")
+
+            # Full-precision MOSS falls back to native LoraLoader when MOSSLoRA is absent
+            native.LoraLoader.reset_mock()
+            native.LoraLoader.return_value.load_lora.side_effect = [("fm1", "c1"), ("fm2", "c2")]
+            self.assertEqual(stack.apply(bf16_model, selection, "c0"), ("fm2", "c2"))
+            self.assertEqual(native.LoraLoader.return_value.load_lora.call_count, 2)
 
             moss_loader = Mock()
-            moss_loader.return_value.patch.side_effect = [("mm1",), ("mm2",)]
             native.NODE_CLASS_MAPPINGS = {"MOSSLoRA": moss_loader}
             try:
-                self.assertEqual(stack.apply("m0", selection, "c0", moss_mode=True), ("mm2", "c0"))
-                self.assertEqual(moss_loader.return_value.patch.call_args_list[0].args, ("m0", "a.safetensors", 0.75))
-                self.assertEqual(moss_loader.return_value.patch.call_args_list[0].kwargs, {"bypass": True})
-                self.assertEqual(moss_loader.return_value.patch.call_args_list[1].args, ("mm1", "b.safetensors", 0.35))
-                self.assertEqual(moss_loader.return_value.patch.call_args_list[1].kwargs, {"bypass": True})
+                # Quantized MOSS (QuantizedTensor / int8 / fp8) -> bypass=True
+                for q_model in (quant_model, int8_model, fp8_model):
+                    moss_loader.reset_mock()
+                    moss_loader.return_value.patch.side_effect = [("mm1",), ("mm2",)]
+                    self.assertEqual(stack.apply(q_model, selection, "c0"), ("mm2", "c0"))
+                    self.assertEqual(moss_loader.return_value.patch.call_args_list[0].args, (q_model, "a.safetensors", 0.75))
+                    self.assertEqual(moss_loader.return_value.patch.call_args_list[0].kwargs, {"bypass": True})
+                    self.assertEqual(moss_loader.return_value.patch.call_args_list[1].args, ("mm1", "b.safetensors", 0.35))
+                    self.assertEqual(moss_loader.return_value.patch.call_args_list[1].kwargs, {"bypass": True})
+
+                # Full-precision MOSS (bf16) -> bypass=False
+                moss_loader.reset_mock()
+                moss_loader.return_value.patch.side_effect = [("bm1",), ("bm2",)]
+                self.assertEqual(stack.apply(bf16_model, selection, "c0"), ("bm2", "c0"))
+                self.assertEqual(moss_loader.return_value.patch.call_args_list[0].kwargs, {"bypass": False})
+                self.assertEqual(moss_loader.return_value.patch.call_args_list[1].kwargs, {"bypass": False})
+
+                # Non-MOSS model -> native LoraLoader
+                moss_loader.reset_mock()
+                native.LoraLoader.reset_mock()
+                native.LoraLoader.return_value.load_lora.side_effect = [("nm1", "c1"), ("nm2", "c2")]
+                self.assertEqual(stack.apply(native_model, selection, "c0"), ("nm2", "c2"))
+                moss_loader.return_value.patch.assert_not_called()
+                self.assertEqual(native.LoraLoader.return_value.load_lora.call_count, 2)
             finally:
                 del native.NODE_CLASS_MAPPINGS
+
+    def test_presets_crud_layout_and_cover(self):
+        import io
+        with tempfile.TemporaryDirectory() as tmp, patch.object(radial, "PATH_CONFIG", Path(tmp) / "user" / "paths.json"):
+            empty_res = asyncio.run(radial.get_presets_route(types.SimpleNamespace()))
+            self.assertEqual(empty_res.status, 200)
+            self.assertEqual(json.loads(empty_res.text), {"presets": [], "slots": None})
+
+            save_req = types.SimpleNamespace(
+                headers={"Origin": "http://localhost:8188"},
+                host="localhost:8188",
+                content_type="application/json",
+                json=AsyncMock(return_value={
+                    "name": " 夜景人像组合 ",
+                    "notes": " 配合 20 步 ",
+                    "items": [
+                        {"name": "a.safetensors", "strength_model": 0.85, "enabled": True},
+                        {"name": "b.safetensors", "strength_model": 0.4, "enabled": False},
+                    ],
+                }),
+            )
+            created = asyncio.run(radial.save_preset_route(save_req))
+            self.assertEqual(created.status, 200)
+            created_body = json.loads(created.text)
+            preset = created_body["preset"]
+            pid = preset["id"]
+            self.assertEqual(preset["name"], "夜景人像组合")
+            self.assertEqual(preset["notes"], "配合 20 步")
+            self.assertFalse(preset["has_cover"])
+            self.assertEqual(len(preset["items"]), 2)
+
+            save_req.json = AsyncMock(return_value={
+                "id": pid,
+                "name": "夜景人像v2",
+                "notes": "",
+                "items": [{"name": "a.safetensors", "strength_model": 1.0}],
+            })
+            updated = asyncio.run(radial.save_preset_route(save_req))
+            self.assertEqual(updated.status, 200)
+            self.assertEqual(json.loads(updated.text)["preset"]["name"], "夜景人像v2")
+
+            for bad in (
+                {"name": "", "items": [{"name": "a.safetensors"}]},
+                {"name": "ok", "items": []},
+                {"name": "ok", "items": [{"name": "a.safetensors"}, {"name": "a.safetensors"}]},
+                {"name": "ok", "items": [{"name": "a.safetensors", "strength_model": "bad"}]},
+            ):
+                save_req.json = AsyncMock(return_value=bad)
+                self.assertEqual(asyncio.run(radial.save_preset_route(save_req)).status, 400)
+
+            layout_req = types.SimpleNamespace(
+                headers={"Origin": "http://localhost:8188"},
+                host="localhost:8188",
+                content_type="application/json",
+                json=AsyncMock(return_value={"slots": [None, pid, pid]}),
+            )
+            layout_res = asyncio.run(radial.set_preset_layout_route(layout_req))
+            self.assertEqual(layout_res.status, 200)
+            self.assertEqual(json.loads(layout_res.text)["slots"], [None, pid, None])
+
+            layout_req.json = AsyncMock(return_value={"slots": ["00000000"]})
+            self.assertEqual(asyncio.run(radial.set_preset_layout_route(layout_req)).status, 400)
+
+            buf = io.BytesIO()
+            Image.new("RGB", (1600, 900), "#4a7a68").save(buf, format="PNG")
+            png_bytes = buf.getvalue()
+
+            class BytesContent:
+                def __init__(self, payload):
+                    self.payload = payload
+
+                async def iter_chunked(self, _):
+                    if self.payload:
+                        yield self.payload
+
+            cover_req = types.SimpleNamespace(
+                headers={"Origin": "http://localhost:8188"},
+                host="localhost:8188",
+                query={"id": pid},
+                content=BytesContent(png_bytes),
+            )
+            cover_res = asyncio.run(radial.set_preset_cover_route(cover_req))
+            self.assertEqual(cover_res.status, 200)
+            cover_data = json.loads(cover_res.text)["preset"]
+            self.assertTrue(cover_data["has_cover"])
+            self.assertGreater(cover_data["cover_version"], 0)
+
+            get_cover_res = asyncio.run(radial.get_preset_cover_route(types.SimpleNamespace(query={"id": pid})))
+            self.assertEqual(get_cover_res.status, 200)
+            cover_file = get_cover_res._path
+            with Image.open(cover_file) as img:
+                self.assertEqual(img.format, "WEBP")
+                self.assertLessEqual(max(img.size), 1024)
+
+            bad_cover_req = types.SimpleNamespace(
+                headers={"Origin": "http://localhost:8188"},
+                host="localhost:8188",
+                query={"id": pid},
+                content=BytesContent(b"not-an-image"),
+            )
+            self.assertEqual(asyncio.run(radial.set_preset_cover_route(bad_cover_req)).status, 422)
+
+            del_cover_req = types.SimpleNamespace(
+                headers={"Origin": "http://localhost:8188"},
+                host="localhost:8188",
+                content_type="application/json",
+                json=AsyncMock(return_value={"id": pid}),
+            )
+            del_cover_res = asyncio.run(radial.delete_preset_cover_route(del_cover_req))
+            self.assertEqual(del_cover_res.status, 200)
+            self.assertFalse(json.loads(del_cover_res.text)["preset"]["has_cover"])
+            self.assertFalse(cover_file.exists())
+
+            cover_req.content = BytesContent(png_bytes)
+            self.assertEqual(asyncio.run(radial.set_preset_cover_route(cover_req)).status, 200)
+            self.assertTrue(cover_file.exists())
+
+            del_req = types.SimpleNamespace(
+                headers={"Origin": "http://localhost:8188"},
+                host="localhost:8188",
+                content_type="application/json",
+                json=AsyncMock(return_value={"id": pid}),
+            )
+            del_res = asyncio.run(radial.delete_preset_route(del_req))
+            self.assertEqual(del_res.status, 200)
+            del_body = json.loads(del_res.text)
+            self.assertEqual(del_body["presets"], [])
+            self.assertEqual(del_body["slots"], [None, None, None])
+            self.assertFalse(cover_file.exists())
 
     def test_metadata_and_covers(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -362,25 +538,32 @@ class BackendTest(unittest.TestCase):
             sel_all_muted = json.dumps([{"name": "a.safetensors", "enabled": False}])
 
             self.assertNotEqual(
-                radial.RadialLoraStack.IS_CHANGED(sel_all, moss_mode=False),
-                radial.RadialLoraStack.IS_CHANGED(sel_muted, moss_mode=False),
+                radial.RadialLoraStack.IS_CHANGED(sel_all),
+                radial.RadialLoraStack.IS_CHANGED(sel_muted),
             )
 
             native.LoraLoader.reset_mock()
             native.LoraLoader.return_value.load_lora.side_effect = [("m1", "c1")]
             stack = radial.RadialLoraStack()
-            self.assertEqual(stack.apply("m0", sel_muted, "c0", moss_mode=False), ("m1", "c1"))
+            self.assertEqual(stack.apply("m0", sel_muted, "c0"), ("m1", "c1"))
             self.assertEqual(native.LoraLoader.return_value.load_lora.call_count, 1)
             self.assertEqual(native.LoraLoader.return_value.load_lora.call_args.args, ("m0", "c0", "b.safetensors", 0.4, 1.0))
+
+            class QuantizedTensor:
+                dtype = "torch.int8"
+
+            quant_layer = types.SimpleNamespace(modules=lambda: [types.SimpleNamespace(weight=QuantizedTensor())])
+            quant_dit = types.SimpleNamespace(video_head_modulation=True, final_norm_video=True, layers=[quant_layer])
+            quant_model = types.SimpleNamespace(get_model_object=lambda _: quant_dit)
 
             moss_loader = Mock()
             moss_loader.return_value.patch.side_effect = [("mm1",)]
             native.NODE_CLASS_MAPPINGS = {"MOSSLoRA": moss_loader}
             try:
-                self.assertEqual(stack.apply("m0", sel_all_muted, "c0", moss_mode=True), ("m0", "c0"))
+                self.assertEqual(stack.apply(quant_model, sel_all_muted, "c0"), (quant_model, "c0"))
                 moss_loader.return_value.patch.assert_not_called()
-                self.assertEqual(stack.apply("m0", sel_muted, "c0", moss_mode=True), ("mm1", "c0"))
-                moss_loader.return_value.patch.assert_called_once_with("m0", "b.safetensors", 0.4, bypass=True)
+                self.assertEqual(stack.apply(quant_model, sel_muted, "c0"), ("mm1", "c0"))
+                moss_loader.return_value.patch.assert_called_once_with(quant_model, "b.safetensors", 0.4, bypass=True)
             finally:
                 del native.NODE_CLASS_MAPPINGS
 

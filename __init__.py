@@ -1,13 +1,16 @@
 """Local-only LoRA browser and a stack delegating to ComfyUI's native loader."""
 import asyncio
 import hashlib
+import io
 import json
 import math
 import logging
 import os
+import re
 import struct
 import tempfile
 import time
+import uuid
 import warnings
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -29,6 +32,7 @@ _owned_paths = []
 _extra_paths = []
 _path_lock = asyncio.Lock()
 _custom_triggers_lock = asyncio.Lock()
+_presets_lock = asyncio.Lock()
 _thumbnail_slots = asyncio.Semaphore(3)
 MAX_COVER_BYTES = 256 * 1024 * 1024
 MAX_COVER_PIXELS = 180_000_000
@@ -36,6 +40,9 @@ MAX_COVER_CACHE_BYTES = 512 * 1024 * 1024
 MAX_COVER_CACHE_FILES = 4000
 MAX_LOOKUP_CACHE_BYTES = 64 * 1024 * 1024
 MAX_LOOKUP_CACHE_FILES = 3000
+MAX_PRESETS = 100
+MAX_PRESET_COVER_UPLOAD = 32 * 1024 * 1024
+_PRESET_ID_RE = re.compile(r"^[a-f0-9]{8,32}$")
 _last_sweep = 0.0
 
 
@@ -284,6 +291,166 @@ def resolve_lora_triggers(name, path):
         return {"name": name, "source": "local", "triggers": local_words}
 
     return {"name": name, "source": "none", "triggers": []}
+
+
+def _presets_file():
+    return PATH_CONFIG.parent / "presets.json"
+
+
+def _preset_covers_dir():
+    return PATH_CONFIG.parent / "preset_covers"
+
+
+def _validate_preset_id(value):
+    if not isinstance(value, str) or not _PRESET_ID_RE.match(value):
+        raise ValueError("预设标识无效")
+    return value
+
+
+def validate_preset_items(items):
+    if not isinstance(items, list) or not (1 <= len(items) <= 32):
+        raise ValueError("预设必须包含 1 到 32 个 LoRA")
+    cleaned = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("预设 LoRA 项格式无效")
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name) > 512:
+            raise ValueError("预设中存在无效的 LoRA 名称")
+        if name in seen:
+            raise ValueError("预设中不能包含重复的 LoRA")
+        seen.add(name)
+        strengths = {}
+        for key in ("strength_model", "strength_clip"):
+            strength = item.get(key, 1.0)
+            if isinstance(strength, bool) or not isinstance(strength, (int, float)) or not math.isfinite(strength) or not -100 <= strength <= 100:
+                raise ValueError("LoRA 强度必须是 -100 到 100 之间的有效数值")
+            strengths[key] = float(strength)
+        enabled = item.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise ValueError("LoRA 启用状态必须是布尔值")
+        cleaned.append({
+            "name": name,
+            "strength_model": strengths["strength_model"],
+            "strength_clip": strengths["strength_clip"],
+            "enabled": enabled,
+        })
+    return cleaned
+
+
+def validate_preset_slots(slots, valid_ids):
+    if slots is None:
+        return None
+    if not isinstance(slots, list) or len(slots) > 10:
+        raise ValueError("轮盘槽位数据无效")
+    cleaned = []
+    seen = set()
+    for entry in slots:
+        if entry is None:
+            cleaned.append(None)
+        elif isinstance(entry, str) and entry in valid_ids:
+            if entry in seen:
+                cleaned.append(None)
+            else:
+                seen.add(entry)
+                cleaned.append(entry)
+        else:
+            raise ValueError("轮盘槽位包含不存在的预设")
+    return cleaned
+
+
+def read_presets_store():
+    raw = read_json(_presets_file())
+    covers_dir = _preset_covers_dir()
+    presets = []
+    seen_ids = set()
+    for item in raw.get("presets", []) if isinstance(raw.get("presets"), list) else []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            pid = _validate_preset_id(item.get("id"))
+            if pid in seen_ids:
+                continue
+            pname = item.get("name")
+            if not isinstance(pname, str) or not pname.strip():
+                continue
+            notes = item.get("notes", "")
+            notes = notes.strip()[:1000] if isinstance(notes, str) else ""
+            items = validate_preset_items(item.get("items"))
+        except ValueError:
+            continue
+        seen_ids.add(pid)
+        has_cover = (covers_dir / f"{pid}.webp").is_file()
+        cover_version = item.get("cover_version", 0)
+        if not has_cover or not isinstance(cover_version, (int, float)) or isinstance(cover_version, bool):
+            cover_version = 0
+        created_at = item.get("created_at", 0)
+        updated_at = item.get("updated_at", 0)
+        presets.append({
+            "id": pid,
+            "name": pname.strip()[:80],
+            "notes": notes,
+            "items": items,
+            "has_cover": has_cover,
+            "cover_version": int(cover_version),
+            "created_at": float(created_at) if isinstance(created_at, (int, float)) and not isinstance(created_at, bool) else 0.0,
+            "updated_at": float(updated_at) if isinstance(updated_at, (int, float)) and not isinstance(updated_at, bool) else 0.0,
+        })
+    slots = None
+    if isinstance(raw.get("slots"), list):
+        slots = []
+        seen_slots = set()
+        for entry in raw["slots"][:10]:
+            if isinstance(entry, str) and entry in seen_ids and entry not in seen_slots:
+                seen_slots.add(entry)
+                slots.append(entry)
+            else:
+                slots.append(None)
+    return {"schema": 1, "presets": presets, "slots": slots}
+
+
+def write_presets_store(store):
+    target = _presets_file()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, suffix=".tmp", delete=False) as stream:
+            temporary = stream.name
+            json.dump(store, stream, ensure_ascii=False, indent=2)
+        os.replace(temporary, target)
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def save_preset_cover_bytes(preset_id, raw_bytes):
+    pid = _validate_preset_id(preset_id)
+    if not raw_bytes or len(raw_bytes) > MAX_PRESET_COVER_UPLOAD:
+        raise ValueError("封面文件为空或超过 32 MB 上限")
+    target = _preset_covers_dir() / f"{pid}.webp"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(raw_bytes)) as image:
+                if image.width * image.height > MAX_COVER_PIXELS:
+                    raise ValueError("封面分辨率过高，无法生成预览（上限 1.8 亿像素）")
+                image.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+                if image.mode not in ("RGB", "RGBA"):
+                    image = image.convert("RGBA" if "A" in image.getbands() else "RGB")
+                with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".webp", delete=False) as stream:
+                    temporary = Path(stream.name)
+                image.save(temporary, "WEBP", quality=85)
+        os.replace(temporary, target)
+        temporary = None
+        return target
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as error:
+        raise ValueError("封面图片损坏、格式不支持或分辨率过高") from error
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 _cover_listing = {}
@@ -602,6 +769,180 @@ async def get_triggers_batch(request):
         return web.json_response({"error": str(error)}, status=400)
 
 
+@PromptServer.instance.routes.get("/radial-lora/presets")
+async def get_presets_route(request):
+    store = await asyncio.to_thread(read_presets_store)
+    return web.json_response({"presets": store["presets"], "slots": store["slots"]})
+
+
+@PromptServer.instance.routes.post("/radial-lora/presets/save")
+async def save_preset_route(request):
+    require_same_origin(request)
+    if request.content_type != "application/json":
+        raise web.HTTPUnsupportedMediaType()
+    try:
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise ValueError("请求格式无效")
+        raw_id = data.get("id")
+        preset_id = _validate_preset_id(raw_id) if raw_id is not None else None
+        name = data.get("name")
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 80:
+            raise ValueError("预设名称不能为空且最多 80 字")
+        name = name.strip()
+        notes = data.get("notes", "")
+        if not isinstance(notes, str) or len(notes.strip()) > 1000:
+            raise ValueError("预设备注最多 1000 字")
+        notes = notes.strip()
+        items = validate_preset_items(data.get("items"))
+        now = time.time()
+        async with _presets_lock:
+            store = await asyncio.to_thread(read_presets_store)
+            presets = store["presets"]
+            if preset_id is not None:
+                target = next((item for item in presets if item["id"] == preset_id), None)
+                if target is None:
+                    return web.json_response({"error": "未找到要更新的预设"}, status=404)
+                target["name"] = name
+                target["notes"] = notes
+                target["items"] = items
+                target["updated_at"] = now
+                saved = target
+            else:
+                if len(presets) >= MAX_PRESETS:
+                    raise ValueError(f"最多保存 {MAX_PRESETS} 个预设")
+                pid = uuid.uuid4().hex[:16]
+                saved = {
+                    "id": pid,
+                    "name": name,
+                    "notes": notes,
+                    "items": items,
+                    "has_cover": False,
+                    "cover_version": 0,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                presets.append(saved)
+            await asyncio.to_thread(write_presets_store, store)
+            return web.json_response({"preset": saved, "presets": store["presets"], "slots": store["slots"]})
+    except (ValueError, OSError) as error:
+        return web.json_response({"error": str(error)}, status=400)
+
+
+@PromptServer.instance.routes.post("/radial-lora/presets/delete")
+async def delete_preset_route(request):
+    require_same_origin(request)
+    if request.content_type != "application/json":
+        raise web.HTTPUnsupportedMediaType()
+    try:
+        data = await request.json()
+        preset_id = _validate_preset_id(data.get("id") if isinstance(data, dict) else None)
+        async with _presets_lock:
+            store = await asyncio.to_thread(read_presets_store)
+            before = len(store["presets"])
+            store["presets"] = [item for item in store["presets"] if item["id"] != preset_id]
+            if len(store["presets"]) == before:
+                return web.json_response({"error": "预设不存在"}, status=404)
+            if isinstance(store.get("slots"), list):
+                store["slots"] = [None if slot == preset_id else slot for slot in store["slots"]]
+            await asyncio.to_thread(write_presets_store, store)
+            cover_file = _preset_covers_dir() / f"{preset_id}.webp"
+            await asyncio.to_thread(cover_file.unlink, missing_ok=True)
+            return web.json_response({"deleted": preset_id, "presets": store["presets"], "slots": store["slots"]})
+    except (ValueError, OSError) as error:
+        return web.json_response({"error": str(error)}, status=400)
+
+
+@PromptServer.instance.routes.post("/radial-lora/presets/layout")
+async def set_preset_layout_route(request):
+    require_same_origin(request)
+    if request.content_type != "application/json":
+        raise web.HTTPUnsupportedMediaType()
+    try:
+        data = await request.json()
+        if not isinstance(data, dict) or "slots" not in data:
+            raise ValueError("缺少 slots 参数")
+        async with _presets_lock:
+            store = await asyncio.to_thread(read_presets_store)
+            valid_ids = {item["id"] for item in store["presets"]}
+            store["slots"] = validate_preset_slots(data.get("slots"), valid_ids)
+            await asyncio.to_thread(write_presets_store, store)
+            return web.json_response({"slots": store["slots"]})
+    except (ValueError, OSError) as error:
+        return web.json_response({"error": str(error)}, status=400)
+
+
+@PromptServer.instance.routes.get("/radial-lora/presets/cover")
+async def get_preset_cover_route(request):
+    try:
+        preset_id = _validate_preset_id(request.query.get("id"))
+        target = _preset_covers_dir() / f"{preset_id}.webp"
+        if not target.is_file():
+            raise web.HTTPNotFound()
+        return web.FileResponse(target, headers={"X-Content-Type-Options": "nosniff", "Content-Type": "image/webp", "Cache-Control": "no-store"})
+    except ValueError:
+        raise web.HTTPNotFound()
+
+
+@PromptServer.instance.routes.post("/radial-lora/presets/cover")
+async def set_preset_cover_route(request):
+    require_same_origin(request)
+    try:
+        preset_id = _validate_preset_id(request.query.get("id"))
+    except ValueError as error:
+        return web.json_response({"error": str(error)}, status=400)
+    raw = bytearray()
+    try:
+        async for chunk in request.content.iter_chunked(65536):
+            raw.extend(chunk)
+            if len(raw) > MAX_PRESET_COVER_UPLOAD:
+                return web.json_response({"error": "封面文件过大，上限 32 MB"}, status=400)
+    except Exception:
+        return web.json_response({"error": "读取封面数据失败"}, status=400)
+    if not raw:
+        return web.json_response({"error": "封面文件为空"}, status=400)
+    try:
+        async with _presets_lock:
+            store = await asyncio.to_thread(read_presets_store)
+            target = next((item for item in store["presets"] if item["id"] == preset_id), None)
+            if target is None:
+                return web.json_response({"error": "预设不存在"}, status=404)
+            await asyncio.to_thread(save_preset_cover_bytes, preset_id, bytes(raw))
+            target["has_cover"] = True
+            target["cover_version"] = int(time.time() * 1000)
+            target["updated_at"] = time.time()
+            await asyncio.to_thread(write_presets_store, store)
+            return web.json_response({"preset": target})
+    except ValueError as error:
+        return web.json_response({"error": str(error)}, status=422)
+    except OSError as error:
+        return web.json_response({"error": str(error)}, status=400)
+
+
+@PromptServer.instance.routes.post("/radial-lora/presets/cover/delete")
+async def delete_preset_cover_route(request):
+    require_same_origin(request)
+    if request.content_type != "application/json":
+        raise web.HTTPUnsupportedMediaType()
+    try:
+        data = await request.json()
+        preset_id = _validate_preset_id(data.get("id") if isinstance(data, dict) else None)
+        async with _presets_lock:
+            store = await asyncio.to_thread(read_presets_store)
+            target = next((item for item in store["presets"] if item["id"] == preset_id), None)
+            if target is None:
+                return web.json_response({"error": "预设不存在"}, status=404)
+            cover_file = _preset_covers_dir() / f"{preset_id}.webp"
+            await asyncio.to_thread(cover_file.unlink, missing_ok=True)
+            target["has_cover"] = False
+            target["cover_version"] = 0
+            target["updated_at"] = time.time()
+            await asyncio.to_thread(write_presets_store, store)
+            return web.json_response({"preset": target})
+    except (ValueError, OSError) as error:
+        return web.json_response({"error": str(error)}, status=400)
+
+
 @PromptServer.instance.routes.get("/radial-lora/thumbnail")
 async def get_thumbnail(request):
     try:
@@ -647,6 +988,58 @@ def parse_selection(value):
     return selected
 
 
+def _is_moss_model(model):
+    getter = getattr(model, "get_model_object", None)
+    if not callable(getter):
+        return False
+    try:
+        dit = getter("diffusion_model")
+    except Exception:
+        return False
+    return dit is not None and hasattr(dit, "video_head_modulation") and hasattr(dit, "final_norm_video")
+
+
+def _is_quantized_moss_model(model):
+    getter = getattr(model, "get_model_object", None)
+    if not callable(getter):
+        return False
+    try:
+        dit = getter("diffusion_model")
+    except Exception:
+        return False
+    if dit is None:
+        return False
+    layers = getattr(dit, "layers", None)
+    scope = dit
+    if layers is not None:
+        try:
+            if len(layers) > 0:
+                scope = layers[0]
+        except Exception:
+            pass
+    modules_fn = getattr(scope, "modules", None)
+    if not callable(modules_fn):
+        return False
+    for module in modules_fn():
+        weight = getattr(module, "weight", None)
+        if weight is None:
+            continue
+        cls_name = type(weight).__name__
+        if "Quantized" in cls_name or "GGML" in cls_name:
+            return True
+        is_fp = getattr(weight, "is_floating_point", None)
+        if callable(is_fp):
+            try:
+                if not is_fp():
+                    return True
+            except Exception:
+                pass
+        dtype_str = str(getattr(weight, "dtype", "")).lower()
+        if "float8" in dtype_str or "int8" in dtype_str or "uint8" in dtype_str:
+            return True
+    return False
+
+
 class RadialLoraStack:
     @classmethod
     def INPUT_TYPES(cls):
@@ -657,22 +1050,13 @@ class RadialLoraStack:
             },
             "optional": {
                 "clip": ("CLIP",),
-                "moss_mode": (
-                    "BOOLEAN",
-                    {
-                        "default": False,
-                        "label_on": "MOSS (Bypass)",
-                        "label_off": "Anima (原生)",
-                        "tooltip": "关闭：Anima / 通用模型（使用 ComfyUI 原生加载器）；开启：MOSS-Image（调用 comfyui-moss-toolkit 的 Bypass 模式，保护 INT8 底模精度）。",
-                    },
-                ),
             },
         }
 
     RETURN_TYPES = ("MODEL", "CLIP")
     FUNCTION = "apply"
     CATEGORY = "loaders/LoRA"
-    DESCRIPTION = "Open the radial wheel to equip LoRAs. Supports Anima/native loading or MOSS-Image Bypass mode via comfyui-moss-toolkit. Empty selection passes through. CLIP is optional for model-only workflows."
+    DESCRIPTION = "Open the radial wheel to equip LoRAs. Automatically detects native models, full-precision MOSS-Image (fast patch), and quantized MOSS-Image (lossless Bypass via comfyui-moss-toolkit). Empty selection passes through. CLIP is optional for model-only workflows."
 
     @classmethod
     def VALIDATE_INPUTS(cls, selection):
@@ -684,24 +1068,24 @@ class RadialLoraStack:
 
     @classmethod
     def IS_CHANGED(cls, selection, **kwargs):
-        return (
-            bool(kwargs.get("moss_mode", False)),
-            [(item["name"], item["enabled"], lora_path(item["name"]).stat().st_mtime_ns) for item in parse_selection(selection)],
-        )
+        return [(item["name"], item["enabled"], lora_path(item["name"]).stat().st_mtime_ns) for item in parse_selection(selection)]
 
-    def apply(self, model, selection, clip=None, moss_mode=False):
+    def apply(self, model, selection, clip=None):
         selected = parse_selection(selection)
         active = [item for item in selected if item.get("enabled", True)]
         if not active:
             return model, clip
-        if moss_mode:
+        if _is_moss_model(model):
+            quantized = _is_quantized_moss_model(model)
             moss_cls = getattr(nodes, "NODE_CLASS_MAPPINGS", {}).get("MOSSLoRA")
-            if moss_cls is None:
-                raise ValueError("MOSS (Bypass) 模式需要安装 comfyui-moss-toolkit（未找到 MOSSLoRA 节点）。若使用 BF16 底模，请切回 Anima (原生) 模式。")
-            moss_loader = moss_cls()
-            for item in active:
-                (model,) = moss_loader.patch(model, item["name"], item["strength_model"], bypass=True)
-            return model, clip
+            if moss_cls is not None:
+                moss_loader = moss_cls()
+                for item in active:
+                    (model,) = moss_loader.patch(model, item["name"], item["strength_model"], bypass=quantized)
+                return model, clip
+            if quantized:
+                raise ValueError("检测到量化 MOSS-Image 底模，需要安装 comfyui-moss-toolkit（未找到 MOSSLoRA 节点）以启用无损 Bypass 模式。")
+            logging.warning("[Radial LoRA] MOSSLoRA not found; falling back to native LoraLoader for full-precision MOSS-Image model.")
         for item in active:
             model, clip = nodes.LoraLoader().load_lora(model, clip, item["name"], item["strength_model"], item["strength_clip"] if clip is not None else 0)
         return model, clip

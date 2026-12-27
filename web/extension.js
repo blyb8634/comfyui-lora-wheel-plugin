@@ -134,17 +134,12 @@ app.registerExtension({
     { id: "RadialLoRA.Appearance.CoverMode", name: "饼状图封面", category: ["LoRA 轮盘", "外观", "饼状图封面"], type: "combo", defaultValue: "contain", options: [{ text: "缩小（完整显示）", value: "contain" }, { text: "填充（铺满扇区）", value: "fill" }], onChange: value => updateAppearance({ coverMode: value }) },
     { id: "RadialLoRA.Appearance.Sectors", name: "轮盘扇区数量", category: ["LoRA 轮盘", "外观", "轮盘扇区数量"], type: "slider", defaultValue: 6, attrs: { min: 4, max: 10, step: 1 }, tooltip: "每页均分为 4–10 个扇区，默认 6；数量越多，封面和名称越紧凑。", onChange: value => updateAppearance({ sectors: value }) },
   ],
-  nodeCreated(node) {
-    if (node.comfyClass !== "RadialLoraStack") return;
-    node._rlSyncMode?.();
-  },
   loadedGraphNode(node) {
     if (node.comfyClass !== "RadialLoraStack") return;
     if (node.title === "LoRA 轮盘 · Radial Stack") node.title = "LoRA 轮盘 · LoRA Wheel";
-    node._rlSyncMode?.();
     const widget = node.widgets?.find(w => w.name === "selection");
     try {
-      const minHeight = Math.max(156 + JSON.parse(widget.value).length * 64, node.computeSize?.()?.[1] ?? 0);
+      const minHeight = Math.max(132 + JSON.parse(widget.value).length * 64, node.computeSize?.()?.[1] ?? 0);
       if (node.size && typeof node.setSize === 'function' && (node.size[0] < 300 || node.size[1] < minHeight)) node.setSize([Math.max(node.size[0], 300), Math.max(node.size[1], minHeight)]);
     } catch { /* Preserve malformed workflows for inspection. */ }
   },
@@ -168,72 +163,13 @@ app.registerExtension({
         copyAllBtn.textContent = "复制词";
         copyAllBtn.title = "一键复制全部已启用 LoRA 的触发词（优先自定义词）";
         copyAllBtn.setAttribute("aria-label", copyAllBtn.title);
-        const modeSwitch = document.createElement("button");
-        modeSwitch.type = "button";
-        modeSwitch.className = "rl-mode-switch";
-        modeSwitch.setAttribute("role", "switch");
-        modeSwitch.setAttribute("aria-label", "切换 Anima 原生与 MOSS Bypass 模式");
-        const animaSeg = document.createElement("span");
-        animaSeg.className = "rl-mode-seg rl-mode-anima";
-        animaSeg.textContent = "Anima";
-        const mossSeg = document.createElement("span");
-        mossSeg.className = "rl-mode-seg rl-mode-moss";
-        mossSeg.textContent = "MOSS";
-        modeSwitch.append(animaSeg, mossSeg);
-        bar.append(button, copyAllBtn, modeSwitch);
+        bar.append(button, copyAllBtn);
         const container = document.createElement("div");
         container.className = "rl-node";
         const rows = document.createElement("div");
         rows.className = "rl-node-rows";
         container.append(bar, rows);
         let rowCount = 0;
-        const findMossWidget = () => node.widgets?.find(w => w.name === "moss_mode");
-        const isMoss = () => Boolean(findMossWidget()?.value);
-        function syncModeUI() {
-          const moss = isMoss();
-          container.classList.toggle("is-moss", moss);
-          modeSwitch.setAttribute("aria-checked", String(moss));
-          modeSwitch.title = moss ? "当前：MOSS (Bypass) 模式，点击切换为 Anima (原生)" : "当前：Anima (原生) 模式，点击切换为 MOSS (Bypass)";
-          animaSeg.classList.toggle("is-active", !moss);
-          mossSeg.classList.toggle("is-active", moss);
-          const empty = rows.querySelector(".rl-node-empty");
-          if (empty) empty.textContent = `尚未搭载 · ${moss ? "MOSS Bypass" : "Anima 原生"}模式，MODEL / CLIP 原样通过`;
-        }
-        function bindMossWidget() {
-          const mossWidget = findMossWidget();
-          if (mossWidget && !mossWidget._rlBound) {
-            mossWidget._rlBound = true;
-            const origCallback = mossWidget.callback;
-            mossWidget.callback = function (val, ...rest) {
-              const res = origCallback?.apply(this, [val, ...rest]);
-              syncModeUI();
-              return res;
-            };
-          }
-          if (!node._rlWidgetChangedBound) {
-            node._rlWidgetChangedBound = true;
-            const origOnWidgetChanged = node.onWidgetChanged;
-            node.onWidgetChanged = function (wName, val, oldVal, wObj) {
-              const res = origOnWidgetChanged?.apply(this, [wName, val, oldVal, wObj]);
-              if (wName === "moss_mode") syncModeUI();
-              return res;
-            };
-          }
-        }
-        modeSwitch.addEventListener("click", () => {
-          bindMossWidget();
-          const mossWidget = findMossWidget();
-          if (!mossWidget) return;
-          const prev = Boolean(mossWidget.value);
-          const next = !prev;
-          node.graph?.beforeChange();
-          mossWidget.value = next;
-          mossWidget.callback?.(next, app.canvas, node);
-          node.onWidgetChanged?.(mossWidget.name, next, prev, mossWidget);
-          node.graph?.afterChange();
-          syncModeUI();
-          node.setDirtyCanvas(true, true);
-        });
         function commit(next) {
           node.graph?.beforeChange();
           widget.value = next;
@@ -266,6 +202,7 @@ app.registerExtension({
             if (!rowCount) {
               const empty = document.createElement("div");
               empty.className = "rl-node-empty";
+              empty.textContent = "尚未搭载 · 自动识别底模，MODEL / CLIP 原样通过";
               rows.append(empty);
             }
             for (const item of selected) {
@@ -309,7 +246,6 @@ app.registerExtension({
             }
           }
           catch { button.textContent = "◉ 打开轮盘 · 数据需要修复"; copyAllBtn.disabled = true; }
-          syncModeUI();
         }
         const widget = node.addDOMWidget(name, "RADIAL_LORA_SELECTION", container, {
           getValue: () => value,
@@ -317,8 +253,8 @@ app.registerExtension({
             if (next === value) return;
             const oldCount = rowCount;
             value = next; label();
-            const minHeight = Math.max(156 + rowCount * 64, node.computeSize?.()?.[1] ?? 0);
-            const oldMinHeight = 156 + oldCount * 64;
+            const minHeight = Math.max(132 + rowCount * 64, node.computeSize?.()?.[1] ?? 0);
+            const oldMinHeight = 132 + oldCount * 64;
             if (node.size[1] < minHeight || (rowCount < oldCount && node.size[1] <= oldMinHeight + 1)) node.setSize([node.size[0], minHeight]);
           },
           margin: 16,
@@ -335,12 +271,10 @@ app.registerExtension({
           setFolder: value => saveProperty('radialLoraFolder', value),
           fetcher: (url, options) => api.fetchApi(url, options),
           title: node.title,
-          subtitle: isMoss() ? "LOCAL LIBRARY / MOSS BYPASS" : "LOCAL LIBRARY / ANIMA NATIVE",
+          subtitle: "LOCAL LIBRARY / LORA WHEEL",
         }); });
-        node._rlSyncMode = () => { bindMossWidget(); syncModeUI(); };
         label();
-        queueMicrotask(() => node._rlSyncMode?.());
-        return { widget, minWidth: 300, minHeight: 156 };
+        return { widget, minWidth: 300, minHeight: 132 };
       },
     };
   },

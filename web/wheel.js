@@ -121,8 +121,14 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
   const folder = el("select", "rl-folder");
   folder.setAttribute("aria-label", "LoRA 子文件夹");
   folder.append(new Option("全部文件夹", "*"));
+  const viewSwitch = el("div", "rl-view-switch");
+  const loraTab = button("LoRA 库", () => switchView("loras"), "浏览本地 LoRA 轮盘");
+  const presetTab = button("预设轮盘", () => switchView("presets"), "浏览与管理 LoRA 串预设轮盘");
+  loraTab.classList.add("rl-view-tab", "is-active");
+  presetTab.classList.add("rl-view-tab");
+  viewSwitch.append(loraTab, presetTab);
   const actions = el("div", "rl-header-actions");
-  actions.append(folder, button("关闭 ×", () => dialog.close()));
+  actions.append(viewSwitch, folder, button("关闭 ×", () => dialog.close()));
   heading.append(titleBox, actions);
   const toolbar = el("div", "rl-toolbar");
   const search = el("input", "rl-search");
@@ -140,6 +146,7 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
   dialog.append(heading, toolbar, body, status, toast);
   document.body.append(dialog);
   let entries = [], page = 0, current = null, infoToken = 0, editing = false, pendingName = "";
+  let viewMode = 'loras', presetsLoaded = false, presetsLoading = false, presets = [], presetSlots = null, currentPreset = null, creatingPreset = false;
   const coverIndices = new Map();
   const metadata = fetcher === fetch ? sessionMetadata : new Map();
   const online = fetcher === fetch ? sessionOnline : new Map();
@@ -426,7 +433,532 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
     const path = normalized(item.name), directory = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
     return folder.value === "*" || directory === folder.value || (folder.value && directory.startsWith(folder.value + "/"));
   };
-  const filtered = () => entries.filter(item => inFolder(item) && item.name.toLowerCase().includes(search.value.toLowerCase()));
+  const displayTitle = name => String(name || "").replaceAll("\\", "/").split("/").pop().replace(/\.[^.]+$/, "");
+  const filteredPresets = () => {
+    const q = search.value.trim().toLowerCase();
+    if (!q) return presets;
+    return presets.filter(preset => preset.name.toLowerCase().includes(q)
+      || (preset.notes || "").toLowerCase().includes(q)
+      || (preset.items || []).some(item => item.name.toLowerCase().includes(q)));
+  };
+  const defaultPresetSlots = () => presets.slice(0, Math.max(4, Math.min(10, Math.round(Number(appearance.sectors) || 6)))).map(item => item.id);
+  function presetMatchesSelection(preset, items = chosen()) {
+    if (!preset?.items || items.length !== preset.items.length) return false;
+    return preset.items.every((pItem, idx) => {
+      const cItem = items[idx];
+      return cItem && cItem.name === pItem.name
+        && (cItem.enabled !== false) === (pItem.enabled !== false)
+        && Math.round((cItem.strength_model ?? 1) * 100) === Math.round((pItem.strength_model ?? 1) * 100);
+    });
+  }
+  async function ensurePresetsLoaded(force = false) {
+    if ((presetsLoaded && !force) || presetsLoading) return;
+    presetsLoading = true;
+    try {
+      const response = await fetcher('/radial-lora/presets', { signal: controller.signal });
+      if (response.status === 404) throw new Error('预设接口未加载，请先重启 ComfyUI');
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      presets = Array.isArray(data.presets) ? data.presets : [];
+      presetSlots = Array.isArray(data.slots) ? data.slots.slice(0, 10) : null;
+      presetsLoaded = true;
+    } finally {
+      presetsLoading = false;
+    }
+  }
+  async function savePresetLayout(slots) {
+    const nextSlots = Array.isArray(slots) ? slots.slice(0, 10) : null;
+    try {
+      const response = await fetcher('/radial-lora/presets/layout', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ slots: nextSlots }), signal: controller.signal,
+      });
+      if (response.status === 404) throw new Error('预设接口未加载，请先重启 ComfyUI');
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+      presetSlots = Array.isArray(data.slots) ? data.slots : null;
+      render();
+    } catch (error) {
+      if (!controller.signal.aborted) showToast(`保存轮盘布局失败：${error.message}`, true);
+    }
+  }
+  function placePresetInSlot(index, presetId) {
+    if (!presets.some(item => item.id === presetId)) return;
+    const slots = (Array.isArray(presetSlots) ? presetSlots.slice(0, 10) : defaultPresetSlots());
+    const previous = slots.indexOf(presetId);
+    if (previous >= 0) slots[previous] = null;
+    slots[index] = presetId;
+    pendingName = "";
+    savePresetLayout(slots);
+  }
+  async function savePresetPayload(payload) {
+    const response = await fetcher('/radial-lora/presets/save', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload), signal: controller.signal,
+    });
+    if (response.status === 404) throw new Error('预设接口未加载，请先重启 ComfyUI');
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    presets = Array.isArray(data.presets) ? data.presets : presets;
+    presetSlots = Array.isArray(data.slots) ? data.slots : presetSlots;
+    return data.preset;
+  }
+  async function uploadPresetCover(presetId, file) {
+    if (!file) return null;
+    if (file.size > 32 * 1024 * 1024) throw new Error('封面图片不能超过 32 MB');
+    const buffer = await file.arrayBuffer();
+    const response = await fetcher(`/radial-lora/presets/cover?id=${encodeURIComponent(presetId)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': file.type || 'application/octet-stream' },
+      body: buffer,
+      signal: controller.signal,
+    });
+    if (response.status === 404) throw new Error('预设封面接口未加载，请先重启 ComfyUI');
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    const updated = data.preset;
+    presets = presets.map(item => item.id === updated.id ? updated : item);
+    if (currentPreset?.id === updated.id) currentPreset = updated;
+    return updated;
+  }
+  async function clearPresetCover(presetId) {
+    const response = await fetcher('/radial-lora/presets/cover/delete', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: presetId }), signal: controller.signal,
+    });
+    if (response.status === 404) throw new Error('预设封面接口未加载，请先重启 ComfyUI');
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    const updated = data.preset;
+    presets = presets.map(item => item.id === updated.id ? updated : item);
+    if (currentPreset?.id === updated.id) currentPreset = updated;
+    return updated;
+  }
+  function applyPreset(preset, mode = 'replace') {
+    const existing = new Set(entries.map(entry => entry.name));
+    const valid = (preset.items || []).filter(item => existing.has(item.name));
+    const missingCount = (preset.items || []).length - valid.length;
+    if (!valid.length) { showToast('该预设包含的 LoRA 在本地均已缺失', true); return; }
+    if (mode === 'replace') {
+      const next = valid.map(item => ({
+        name: item.name,
+        strength_model: item.strength_model ?? 1,
+        strength_clip: item.strength_clip ?? 1,
+        enabled: item.enabled !== false,
+      }));
+      commit(next);
+      showToast(missingCount ? `已应用预设「${preset.name}」（跳过 ${missingCount} 个缺失 LoRA）` : `已应用预设「${preset.name}」`);
+    } else {
+      const currentItems = chosen();
+      const have = new Set(currentItems.map(item => item.name));
+      const toAdd = valid.filter(item => !have.has(item.name)).map(item => ({
+        name: item.name,
+        strength_model: item.strength_model ?? 1,
+        strength_clip: item.strength_clip ?? 1,
+        enabled: item.enabled !== false,
+      }));
+      if (!toAdd.length) { showToast('该预设中的 LoRA 均已搭载'); return; }
+      const room = Math.max(0, 32 - currentItems.length);
+      if (!room) { showToast('最多搭载 32 个 LoRA', true); return; }
+      commit([...currentItems, ...toAdd.slice(0, room)]);
+      showToast(`已追加 ${Math.min(room, toAdd.length)} 个 LoRA`);
+    }
+  }
+  function renderPresetLibrary() {
+    const oldScroll = info.querySelector('.rl-library')?.scrollTop || 0;
+    const library = el('div', 'rl-library');
+    library.append(el('h3', '', '拖动预设到轮盘扇区'), el('p', 'rl-details', '也可先点预设名称，再点扇区；点已占用扇区可移出。'));
+    const slots = Array.isArray(presetSlots) ? presetSlots.slice(0, 10) : defaultPresetSlots();
+    const sectors = Math.max(4, Math.min(10, Math.round(Number(appearance.sectors) || 6)));
+    for (const preset of filteredPresets()) {
+      const position = slots.indexOf(preset.id);
+      const entry = button(preset.name, () => {
+        pendingName = preset.id;
+        for (const itemBtn of library.querySelectorAll('.rl-library-item')) {
+          itemBtn.classList.toggle('is-picked', itemBtn.dataset.presetId === preset.id);
+          itemBtn.setAttribute('aria-pressed', String(itemBtn.dataset.presetId === preset.id));
+        }
+      }, `${preset.name}（${preset.items.length} 个 LoRA）`);
+      entry.classList.add('rl-library-item');
+      entry.dataset.presetId = preset.id;
+      entry.draggable = true;
+      entry.setAttribute('aria-pressed', String(pendingName === preset.id));
+      if (pendingName === preset.id) entry.classList.add('is-picked');
+      if (position >= 0 && position < sectors) entry.append(el('small', '', `扇区 ${position + 1}`));
+      entry.addEventListener('dragstart', event => { event.dataTransfer.setData('text/plain', preset.id); event.dataTransfer.effectAllowed = 'move'; });
+      library.append(entry);
+    }
+    if (!filteredPresets().length) library.append(el('p', '', '没有匹配的预设。'));
+    info.replaceChildren(library);
+    library.scrollTop = oldScroll;
+  }
+  function renderCreatePresetForm() {
+    const selected = chosen();
+    if (!selected.length) { creatingPreset = false; render(); return; }
+    info.replaceChildren();
+    const wrap = el('div', 'rl-preset-form');
+    wrap.append(el('h3', '', '保存当前 LoRA 串为预设'));
+    const defaultName = selected.length === 1
+      ? displayTitle(selected[0].name)
+      : `${displayTitle(selected[0].name)} 等 ${selected.length} 串`;
+    const nameInput = el('input', 'rl-custom-label rl-preset-name-input');
+    nameInput.type = 'text';
+    nameInput.maxLength = 80;
+    nameInput.placeholder = '输入预设名称（必填）';
+    nameInput.value = defaultName;
+    nameInput.setAttribute('aria-label', '预设名称');
+    const notesInput = el('textarea', 'rl-custom-text');
+    notesInput.rows = 2;
+    notesInput.maxLength = 1000;
+    notesInput.placeholder = '预设备注 / 使用说明（可选）';
+    notesInput.setAttribute('aria-label', '预设备注');
+    let pickedFile = null;
+    const preview = el('div', 'rl-preview rl-preset-preview');
+    preview.append(el('span', 'rl-placeholder', '◈'), el('small', '', '可选：拖入图片或点击下方选择封面'));
+    const fileInput = el('input');
+    fileInput.type = 'file';
+    fileInput.accept = 'image/png,image/jpeg,image/webp';
+    fileInput.hidden = true;
+    const setPickedFile = file => {
+      if (!file) return;
+      pickedFile = file;
+      const previewImg = el('img');
+      previewImg.alt = '封面预览';
+      const reader = new FileReader();
+      reader.onload = () => {
+        previewImg.src = String(reader.result || '');
+        preview.replaceChildren(previewImg);
+      };
+      reader.readAsDataURL(file);
+    };
+    fileInput.addEventListener('change', () => setPickedFile(fileInput.files?.[0]));
+    preview.addEventListener('dragover', event => { event.preventDefault(); preview.classList.add('is-drop-target'); });
+    preview.addEventListener('dragleave', () => preview.classList.remove('is-drop-target'));
+    preview.addEventListener('drop', event => {
+      event.preventDefault();
+      preview.classList.remove('is-drop-target');
+      const file = event.dataTransfer?.files?.[0];
+      if (file) setPickedFile(file);
+    });
+    const coverRow = el('div', 'rl-preset-cover-actions');
+    const pickCoverBtn = button('选择封面图', () => fileInput.click(), '选择本地图片作为预设封面');
+    const clearPickedBtn = button('清除封面', () => {
+      pickedFile = null;
+      fileInput.value = '';
+      preview.replaceChildren(el('span', 'rl-placeholder', '◈'), el('small', '', '可选：拖入图片或点击下方选择封面'));
+    });
+    coverRow.append(pickCoverBtn, clearPickedBtn, fileInput);
+    const itemsSummary = el('div', 'rl-details');
+    itemsSummary.append(el('h4', '', `将包含 ${selected.length} 个 LoRA`));
+    const list = el('ul', 'rl-preset-preview-list');
+    for (const item of selected) {
+      const li = el('li', '', `${displayTitle(item.name)} · ${Number(item.strength_model ?? 1).toFixed(2)}${item.enabled === false ? '（已静音）' : ''}`);
+      list.append(li);
+    }
+    itemsSummary.append(list);
+    const btnRow = el('div', 'rl-preset-actions');
+    const saveBtn = button('保存预设', async () => {
+      const name = nameInput.value.trim();
+      if (!name) { showToast('请输入预设名称', true); nameInput.focus(); return; }
+      saveBtn.disabled = true;
+      try {
+        let saved = await savePresetPayload({ name, notes: notesInput.value.trim(), items: selected });
+        if (pickedFile) {
+          saved = await uploadPresetCover(saved.id, pickedFile);
+        }
+        creatingPreset = false;
+        currentPreset = saved;
+        render();
+        showToast(`已保存预设「${saved.name}」`);
+      } catch (error) {
+        showToast(`保存失败：${error.message}`, true);
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+    saveBtn.classList.add('rl-import-trigger');
+    const cancelBtn = button('取消', () => { creatingPreset = false; render(); });
+    btnRow.append(saveBtn, cancelBtn);
+    wrap.append(preview, coverRow, el('label', 'rl-section-label', '预设名称'), nameInput,
+      el('label', 'rl-section-label', '备注'), notesInput, itemsSummary, btnRow);
+    info.append(wrap);
+    requestAnimationFrame(() => { nameInput.focus(); nameInput.select(); });
+  }
+  async function switchView(nextMode, { preserveCreating = false } = {}) {
+    if (viewMode === nextMode && (!preserveCreating || creatingPreset)) return;
+    flushPendingSaves(false);
+    clearTimeout(queryTimer);
+    clearTimeout(hoverTimer);
+    viewMode = nextMode;
+    editing = false;
+    pendingName = '';
+    if (!preserveCreating) creatingPreset = false;
+    page = 0;
+    search.value = '';
+    dialog.classList.remove('is-editing');
+    edit.textContent = '编辑轮盘';
+    loraTab.classList.toggle('is-active', viewMode === 'loras');
+    presetTab.classList.toggle('is-active', viewMode === 'presets');
+    folder.hidden = viewMode === 'presets';
+    search.placeholder = viewMode === 'presets' ? '搜索预设名称 / 备注 / LoRA…' : '搜索名称 / 文件夹…';
+    search.setAttribute('aria-label', viewMode === 'presets' ? '搜索预设' : '搜索 LoRA');
+    if (viewMode === 'presets' && !presetsLoaded) {
+      info.replaceChildren(el('p', 'rl-details', '正在加载预设轮盘…'));
+      try {
+        await ensurePresetsLoaded();
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          info.replaceChildren(el('p', 'rl-online-error', `无法读取预设：${error.message}`));
+          showToast(error.message, true);
+        }
+        return;
+      }
+    }
+    if (dialog.isConnected) render();
+  }
+  async function openCreatePreset() {
+    if (!chosen().length) { showToast('请先至少搭载 1 个 LoRA', true); return; }
+    creatingPreset = true;
+    await switchView('presets', { preserveCreating: true });
+  }
+  function showPresetInfo(preset) {
+    if (!preset) return;
+    creatingPreset = false;
+    const previousScroll = currentPreset?.id === preset.id ? info.scrollTop : 0;
+    if (currentPreset?.id !== preset.id) {
+      info.classList.add('is-switching');
+      setTimeout(() => info.classList.remove('is-switching'), 180);
+    }
+    currentPreset = preset;
+    for (const part of wheel.querySelectorAll("[data-preset-id]")) part.classList.toggle("is-active", part.dataset.presetId === preset.id);
+    info.replaceChildren();
+    const preview = el("div", "rl-preview rl-preset-preview");
+    if (preset.has_cover) {
+      preview.classList.add('is-loading');
+      const img = el("img");
+      img.alt = preset.name;
+      img.onload = () => preview.classList.remove('is-loading');
+      preview.append(img);
+      setPresetImage(img, preset, "src");
+    } else {
+      preview.append(el("span", "rl-placeholder", "◈"), el("small", "", "暂无封面（可拖入图片或点击下方上传）"));
+    }
+    const fileInput = el("input");
+    fileInput.type = "file";
+    fileInput.accept = "image/png,image/jpeg,image/webp";
+    fileInput.hidden = true;
+    const handleCoverUpload = async file => {
+      if (!file) return;
+      try {
+        const updated = await uploadPresetCover(preset.id, file);
+        if (dialog.isConnected) {
+          render();
+          showToast(`已更新「${updated.name}」的封面`);
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) showToast(`封面上传失败：${error.message}`, true);
+      } finally {
+        fileInput.value = '';
+      }
+    };
+    fileInput.addEventListener("change", () => handleCoverUpload(fileInput.files?.[0]));
+    preview.addEventListener("dragover", event => { event.preventDefault(); preview.classList.add("is-drop-target"); });
+    preview.addEventListener("dragleave", () => preview.classList.remove("is-drop-target"));
+    preview.addEventListener("drop", event => {
+      event.preventDefault();
+      preview.classList.remove("is-drop-target");
+      const file = event.dataTransfer?.files?.[0];
+      if (file) handleCoverUpload(file);
+    });
+    const coverActions = el("div", "rl-preset-cover-actions");
+    const uploadBtn = button(preset.has_cover ? "更换封面" : "上传封面", () => fileInput.click(), "选择本地图片作为预设封面");
+    const clearCoverBtn = button("清除封面", async () => {
+      try {
+        const updated = await clearPresetCover(preset.id);
+        if (dialog.isConnected) { render(); showToast(`已清除「${updated.name}」的封面`); }
+      } catch (error) {
+        if (!controller.signal.aborted) showToast(`清除封面失败：${error.message}`, true);
+      }
+    });
+    clearCoverBtn.disabled = !preset.has_cover;
+    coverActions.append(uploadBtn, clearCoverBtn, fileInput);
+    const primaryActions = el("div", "rl-preset-actions");
+    const applyBtn = button("应用预设", () => applyPreset(preset, "replace"), "替换当前节点搭载的所有 LoRA");
+    applyBtn.classList.add("rl-import-trigger");
+    const appendBtn = button("追加搭载", () => applyPreset(preset, "append"), "保留当前搭载的 LoRA，追加该预设中的其余项");
+    const copyTriggersBtn = button("复制触发词", async () => {
+      const enabledNames = (preset.items || []).filter(item => item.enabled !== false && entries.some(entry => entry.name === item.name)).map(item => item.name);
+      if (!enabledNames.length) { showToast("该预设中暂无可用的已启用本地 LoRA", true); return; }
+      try {
+        copyTriggersBtn.disabled = true;
+        const response = await fetcher('/radial-lora/triggers', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ names: enabledNames }), signal: controller.signal,
+        });
+        if (response.status === 404) throw new Error('触发词接口未加载，请重启 ComfyUI');
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+        const joined = joinTriggers((payload.items || []).flatMap(entry => entry.triggers || []));
+        if (!joined) { showToast('该预设 LoRA 暂无触发词'); return; }
+        await copy(joined, copyTriggersBtn);
+      } catch (error) {
+        if (!controller.signal.aborted) showToast(`复制失败：${error.message}`, true);
+      } finally {
+        copyTriggersBtn.disabled = false;
+      }
+    }, "复制该预设所有已启用 LoRA 的触发词");
+    primaryActions.append(applyBtn, appendBtn, copyTriggersBtn);
+
+    const metaBox = el("div", "rl-preset-form");
+    const stateEl = el("small", "rl-custom-state");
+    const headingRow = el("div", "rl-trigger-heading");
+    headingRow.append(el("h4", "", "预设信息"), stateEl);
+    const nameInput = el("input", "rl-custom-label");
+    nameInput.type = "text";
+    nameInput.maxLength = 80;
+    nameInput.value = preset.name;
+    nameInput.setAttribute("aria-label", "预设名称");
+    const notesInput = el("textarea", "rl-custom-text");
+    notesInput.rows = 2;
+    notesInput.maxLength = 1000;
+    notesInput.placeholder = "预设备注 / 推荐参数…";
+    notesInput.value = preset.notes || "";
+    notesInput.setAttribute("aria-label", "预设备注");
+    const commitMetaEdit = async () => {
+      const nextName = nameInput.value.trim();
+      const nextNotes = notesInput.value.trim();
+      if (!nextName) { nameInput.value = preset.name; showToast("预设名称不能为空", true); return; }
+      if (nextName === preset.name && nextNotes === (preset.notes || "")) return;
+      stateEl.textContent = "保存中…";
+      try {
+        const updated = await savePresetPayload({ id: preset.id, name: nextName, notes: nextNotes, items: preset.items });
+        currentPreset = updated;
+        render();
+        const nextState = info.querySelector('.rl-custom-state');
+        if (nextState) nextState.textContent = "已保存";
+      } catch (error) {
+        stateEl.textContent = `保存失败：${error.message}`;
+        showToast(`保存失败：${error.message}`, true);
+      }
+    };
+    nameInput.addEventListener("blur", commitMetaEdit);
+    notesInput.addEventListener("blur", commitMetaEdit);
+    metaBox.append(headingRow, nameInput, notesInput);
+
+    const itemsBox = el("div", "rl-preset-items rl-details");
+    const itemsHead = el("div", "rl-trigger-heading");
+    const overwriteBtn = button("用当前串覆盖", async () => {
+      const active = chosen();
+      if (!active.length) return;
+      try {
+        const updated = await savePresetPayload({ id: preset.id, name: nameInput.value.trim() || preset.name, notes: notesInput.value.trim(), items: active });
+        currentPreset = updated;
+        render();
+        showToast(`已用当前 LoRA 串更新「${updated.name}」`);
+      } catch (error) {
+        showToast(`更新失败：${error.message}`, true);
+      }
+    }, "使用当前节点搭载的 LoRA 串覆盖此预设");
+    overwriteBtn.disabled = chosen().length === 0;
+    itemsHead.append(el("h4", "", `包含的 LoRA（${preset.items.length}）`), overwriteBtn);
+    itemsBox.append(itemsHead);
+    const existSet = new Set(entries.map(entry => entry.name));
+    preset.items.forEach((pItem, idx) => {
+      const isEnabled = pItem.enabled !== false;
+      const missing = !existSet.has(pItem.name);
+      const row = el("div", `rl-preset-item${isEnabled ? "" : " is-muted"}`);
+      const toggleBtn = document.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = `rl-row-toggle${isEnabled ? " is-enabled" : ""}`;
+      toggleBtn.setAttribute("role", "switch");
+      toggleBtn.setAttribute("aria-checked", String(isEnabled));
+      toggleBtn.title = isEnabled ? "停用该项" : "启用该项";
+      toggleBtn.addEventListener("click", async () => {
+        const nextItems = preset.items.map((it, i) => i === idx ? { ...it, enabled: !(it.enabled !== false) } : it);
+        try {
+          const updated = await savePresetPayload({ id: preset.id, name: preset.name, notes: preset.notes, items: nextItems });
+          currentPreset = updated;
+          render();
+        } catch (error) {
+          showToast(`更新失败：${error.message}`, true);
+        }
+      });
+      const label = el("span", "rl-preset-item-name", displayTitle(pItem.name));
+      label.title = pItem.name;
+      const strength = el("input", "rl-preset-strength");
+      strength.type = "number";
+      strength.min = "-100";
+      strength.max = "100";
+      strength.step = "0.05";
+      strength.value = Number(pItem.strength_model ?? 1).toFixed(2);
+      strength.setAttribute("aria-label", `${displayTitle(pItem.name)} 强度`);
+      strength.addEventListener("change", async () => {
+        const val = Number(strength.value);
+        if (!Number.isFinite(val) || val < -100 || val > 100) { strength.value = Number(pItem.strength_model ?? 1).toFixed(2); return; }
+        const rounded = Math.round(val * 100) / 100;
+        const nextItems = preset.items.map((it, i) => i === idx ? { ...it, strength_model: rounded } : it);
+        try {
+          const updated = await savePresetPayload({ id: preset.id, name: preset.name, notes: preset.notes, items: nextItems });
+          currentPreset = updated;
+          render();
+        } catch (error) {
+          showToast(`更新失败：${error.message}`, true);
+        }
+      });
+      const removeBtn = button("×", async () => {
+        if (preset.items.length <= 1) return;
+        const nextItems = preset.items.filter((_, i) => i !== idx);
+        try {
+          const updated = await savePresetPayload({ id: preset.id, name: preset.name, notes: preset.notes, items: nextItems });
+          currentPreset = updated;
+          render();
+        } catch (error) {
+          showToast(`更新失败：${error.message}`, true);
+        }
+      }, "从预设移出此 LoRA");
+      removeBtn.classList.add("rl-custom-remove");
+      removeBtn.disabled = preset.items.length <= 1;
+      row.append(toggleBtn, label);
+      if (missing) row.append(el("span", "rl-preset-missing", "缺失"));
+      row.append(strength, removeBtn);
+      itemsBox.append(row);
+    });
+
+    const footerActions = el("div", "rl-preset-danger");
+    let confirmTimer;
+    const deleteBtn = button("删除预设", async () => {
+      if (!deleteBtn.dataset.rlConfirm) {
+        deleteBtn.dataset.rlConfirm = "1";
+        deleteBtn.textContent = "确认删除？";
+        clearTimeout(confirmTimer);
+        confirmTimer = setTimeout(() => {
+          delete deleteBtn.dataset.rlConfirm;
+          if (deleteBtn.isConnected) deleteBtn.textContent = "删除预设";
+        }, 3000);
+        return;
+      }
+      clearTimeout(confirmTimer);
+      try {
+        const response = await fetcher('/radial-lora/presets/delete', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: preset.id }), signal: controller.signal,
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+        presets = Array.isArray(data.presets) ? data.presets : presets.filter(item => item.id !== preset.id);
+        presetSlots = Array.isArray(data.slots) ? data.slots : presetSlots;
+        currentPreset = null;
+        render();
+        showToast(`已删除预设「${preset.name}」`);
+      } catch (error) {
+        if (!controller.signal.aborted) showToast(`删除失败：${error.message}`, true);
+      }
+    });
+    deleteBtn.classList.add("is-danger");
+    footerActions.append(deleteBtn);
+    info.append(preview, coverActions, primaryActions, metaBox, itemsBox, footerActions);
+    info.scrollTop = previousScroll;
+  }
   const layoutKey = () => `folder:${folder.value}`;
   const savedSlots = () => {
     const value = getLayout()?.[layoutKey()];
@@ -473,11 +1005,12 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
     info.replaceChildren(library);
     library.scrollTop = oldScroll;
   }
+  const filtered = () => entries.filter(item => inFolder(item) && item.name.toLowerCase().includes(search.value.toLowerCase()));
   const coverURL = (item) => `/radial-lora/thumbnail?name=${encodeURIComponent(item.name)}&index=${coverIndices.get(item.name) || 0}`;
+  const presetCoverURL = (preset) => `/radial-lora/presets/cover?id=${encodeURIComponent(preset.id)}&v=${preset.cover_version || 0}`;
   // Resolve URLs through ComfyUI's fetch wrapper for subpath deployments as well.
   const imageURLs = new Map();
-  async function imageURL(item) {
-    const key = coverURL(item);
+  async function imageURLByUrl(key) {
     if (!imageURLs.has(key)) {
       imageURLs.set(key, (async () => {
         const response = await fetcher(key, { signal: controller.signal });
@@ -492,7 +1025,24 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
     }
     return imageURLs.get(key);
   }
+  function imageURL(item) {
+    return imageURLByUrl(coverURL(item));
+  }
   dialog.addEventListener("close", () => { for (const pending of imageURLs.values()) pending.then(url => URL.revokeObjectURL(url), () => {}); });
+  async function setPresetImage(target, preset, attribute = "src") {
+    if (!preset?.has_cover) return;
+    const key = presetCoverURL(preset);
+    target.dataset.coverKey = key;
+    try {
+      const url = await imageURLByUrl(key);
+      if (target.isConnected && target.dataset.coverKey === key) target.setAttribute(attribute, url);
+    } catch (error) {
+      if (target.tagName.toLowerCase() === 'img' && target.isConnected && target.dataset.coverKey === key) {
+        target.parentElement?.classList.remove('is-loading');
+        target.replaceWith(el('small', 'rl-cover-error', `预设封面加载失败：${error.message}`));
+      }
+    }
+  }
   async function setImage(target, item, attribute = "src") {
     if (!item.cover_count) return;
     const key = coverURL(item);
@@ -549,6 +1099,14 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
     }
     const count = wheel.querySelector(".rl-count");
     if (count) count.textContent = String(enabledCount).padStart(2, "0");
+    for (const part of wheel.querySelectorAll("[data-preset-id]")) {
+      const preset = presets.find(item => item.id === part.dataset.presetId);
+      const matched = preset ? presetMatchesSelection(preset, items) : false;
+      part.classList.toggle("is-loaded", matched);
+      part.setAttribute("aria-pressed", String(matched));
+      part.querySelector(".rl-order").textContent = matched ? "当前已用" : `${preset?.items?.length || 0} 串`;
+    }
+    savePresetBtn.disabled = items.length === 0;
     copyMounted.disabled = enabledCount === 0;
     const missing = items.filter(item => !entries.some(entry => entry.name === item.name));
     status.textContent = missing.length ? `警告：${missing.length} 个已搭载文件已缺失` : '';
@@ -809,7 +1367,138 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
       for (const [key, value] of Object.entries(data.metadata || {})) localInfo.append(el("p", "rl-meta", `${key}: ${value}`));
     } catch (error) { if (token === infoToken) { localInfo.textContent = `本地信息读取失败：${error.message}`; details.open = true; } }
   }
+  function renderPresetWheel() {
+    clearTimeout(hoverTimer);
+    const sectors = Math.max(4, Math.min(10, Math.round(Number(appearance.sectors) || 6)));
+    const matches = filteredPresets(), total = Math.max(1, Math.ceil(matches.length / sectors));
+    const slots = Array.isArray(presetSlots) ? presetSlots.slice(0, 10) : null;
+    const useSlots = !!slots && (editing || !search.value);
+    page = Math.min(Math.max(page, 0), total - 1);
+    pages.textContent = editing ? '编辑' : useSlots ? '自定义' : `${page + 1} / ${total}`;
+    prev.disabled = editing || useSlots || page === 0; next.disabled = editing || useSlots || page === total - 1;
+    wheel.classList.toggle('is-dense', sectors >= 8);
+    wheel.replaceChildren();
+    wheel.append(svg("circle", { cx: 300, cy: 300, r: 287, class: "rl-rim" }));
+    wheel.append(svg("circle", { cx: 300, cy: 300, r: 282, class: "rl-rim-detail" }));
+    const defs = svg("defs");
+    const shade = svg("linearGradient", { id: "rl-shade", x1: "0", y1: "0", x2: "0", y2: "1" });
+    shade.append(svg("stop", { offset: "0%", "stop-color": "#071018", "stop-opacity": ".12" }), svg("stop", { offset: "100%", "stop-color": "#071018", "stop-opacity": ".88" }));
+    defs.append(shade); wheel.append(defs);
+    const visible = useSlots ? Array.from({ length: sectors }, (_, index) => presets.find(item => item.id === slots[index]))
+      : (editing ? presets.slice(0, sectors) : matches.slice(page * sectors, page * sectors + sectors));
+    function bindPresetSlot(target, index, preset) {
+      if (!editing && !preset) return;
+      const activate = () => {
+        if (!editing) { applyPreset(preset, 'replace'); return; }
+        if (pendingName) placePresetInSlot(index, pendingName);
+        else if (preset) {
+          const next = Array.isArray(presetSlots) ? presetSlots.slice(0, 10) : defaultPresetSlots();
+          next[index] = null;
+          savePresetLayout(next);
+        }
+      };
+      target.addEventListener('click', activate);
+      target.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); activate(); }
+        if (editing && (event.key === 'Delete' || event.key === 'Backspace') && preset) {
+          event.preventDefault();
+          const next = Array.isArray(presetSlots) ? presetSlots.slice(0, 10) : defaultPresetSlots();
+          next[index] = null;
+          savePresetLayout(next);
+        }
+        if (["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"].includes(event.key)) {
+          event.preventDefault();
+          const segments = [...wheel.querySelectorAll(editing ? '.rl-slot-target' : '.rl-sector')];
+          const delta = ["ArrowRight", "ArrowDown"].includes(event.key) ? 1 : -1;
+          segments[(index + delta + segments.length) % segments.length].focus();
+        }
+      });
+      if (editing) {
+        target.addEventListener('dragover', event => { event.preventDefault(); target.classList.add('is-drop-target'); });
+        target.addEventListener('dragleave', () => target.classList.remove('is-drop-target'));
+        target.addEventListener('drop', event => { event.preventDefault(); target.classList.remove('is-drop-target'); placePresetInSlot(index, event.dataTransfer.getData('text/plain')); });
+      }
+    }
+    for (let index = 0; index < sectors; index++) {
+      const path = sectorPath(index, sectors), preset = visible[index];
+      wheel.append(svg("path", { d: path, class: "rl-slot" }));
+      if (!preset) {
+        if (editing) {
+          const empty = svg('g', { class: 'rl-slot-target rl-empty', role: 'button', tabindex: '0', 'aria-label': `空扇区 ${index + 1}，拖入预设` });
+          empty.append(svg('path', { d: path, class: 'rl-empty-shape' }));
+          const angle = -Math.PI / 2 + (index + .5) * Math.PI * 2 / sectors;
+          const [cx, cy] = point(185, angle);
+          const plus = svg('text', { x: cx, y: cy + 8, class: 'rl-empty-label' }); plus.textContent = '+';
+          empty.append(plus); wheel.append(empty);
+          bindPresetSlot(empty, index, null);
+        }
+        continue;
+      }
+      const part = svg("g", { class: `rl-sector is-entering${editing ? ' rl-slot-target' : ''}`, "data-preset-id": preset.id, role: "button", tabindex: "0", "aria-label": editing ? `扇区 ${index + 1}：${preset.name}，点击移出` : preset.name });
+      part.append(svg('title'));
+      part.firstChild.textContent = `${preset.name}（${preset.items.length} 个 LoRA）`;
+      const top = svg("g", { class: "rl-top" });
+      const clip = svg("clipPath", { id: `rl-clip-${index}` }); clip.append(svg("path", { d: path })); defs.append(clip);
+      const art = svg("g", { "clip-path": `url(#rl-clip-${index})` });
+      const angle = -Math.PI / 2 + (index + 0.5) * Math.PI * 2 / sectors;
+      const [cx, cy] = point(185, angle);
+      art.append(svg("path", { d: path, fill: ["#3c5559", "#514c62", "#72564a", "#3a4d64", "#55634e", "#634652"][index % 6] }));
+      art.append(svg("path", { d: path, fill: "url(#rl-shade)" }));
+      const content = svg("g", { class: "rl-content" });
+      const coverSize = Math.floor(Math.min(96, (185 * Math.sin(Math.PI / sectors) - 8) * Math.SQRT2));
+      const cover = svg("image", { x: cx - coverSize / 2, y: cy - coverSize / 2, width: coverSize, height: coverSize, preserveAspectRatio: "xMidYMid meet" });
+      if (appearance.coverMode !== "fill") content.append(cover);
+      const monogram = svg("text", { x: cx, y: cy - 16, class: "rl-monogram" });
+      monogram.textContent = preset.has_cover ? "" : "◈";
+      content.append(monogram);
+      const name = svg("text", { x: cx, y: cy + coverSize / 2 + 12, class: "rl-name" });
+      const text = Array.from(preset.name);
+      const lineWidth = Math.min(98, coverSize + 8), lineLength = Math.max(8, Math.floor(lineWidth / 6));
+      for (let line = 0; line < 2; line++) {
+        const span = svg("tspan", { x: cx, dy: line ? 14 : 0 });
+        span.textContent = text.slice(line * lineLength, (line + 1) * lineLength).join('') + (line === 1 && text.length > lineLength * 2 ? "…" : "");
+        if ([...span.textContent].reduce((width, char) => width + (char.charCodeAt(0) > 255 ? 11 : 6), 0) > lineWidth) {
+          span.setAttribute("textLength", String(lineWidth));
+          span.setAttribute("lengthAdjust", "spacingAndGlyphs");
+        }
+        name.append(span);
+      }
+      const order = svg("text", { x: cx, y: cy - 58, class: "rl-order" });
+      content.append(name, order);
+      art.append(content, svg("path", { d: path, class: "rl-press" }));
+      top.append(art, svg("path", { d: path, class: "rl-edge" })); part.append(top); wheel.append(part);
+      if (appearance.coverMode === "fill") {
+        const bounds = part.querySelector('.rl-edge').getBBox();
+        for (const [key, value] of Object.entries({ x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height, preserveAspectRatio: "xMidYMid slice" })) cover.setAttribute(key, value);
+        art.insertBefore(cover, art.children[1]);
+      }
+      setPresetImage(cover, preset, "href");
+      if (!editing) {
+        part.addEventListener("pointerenter", () => {
+          clearTimeout(hoverTimer);
+          if (creatingPreset || isEditingInput() || currentPreset?.id === preset.id) return;
+          hoverTimer = setTimeout(() => {
+            if (!editing && !creatingPreset && !isEditingInput() && currentPreset?.id !== preset.id && dialog.isConnected) showPresetInfo(preset);
+          }, 100);
+        });
+        part.addEventListener("pointerleave", () => clearTimeout(hoverTimer));
+        part.addEventListener("focus", () => { if (!creatingPreset && !isEditingInput() && currentPreset?.id !== preset.id) showPresetInfo(preset); });
+      }
+      bindPresetSlot(part, index, preset);
+    }
+    wheel.append(svg("circle", { cx: 300, cy: 300, r: 86, class: "rl-hub" }));
+    const counter = svg("text", { x: 300, y: 300, class: "rl-count" });
+    const caption = svg("text", { x: 300, y: 326, class: "rl-hub-caption" }); caption.textContent = "EQUIPPED";
+    wheel.append(counter, caption);
+    updateState();
+    if (creatingPreset) renderCreatePresetForm();
+    else if (editing) { currentPreset = null; renderPresetLibrary(); }
+    else if (visible.some(Boolean)) showPresetInfo(visible.find(item => item?.id === currentPreset?.id) || visible.find(Boolean));
+    else { currentPreset = null; info.replaceChildren(el("p", "rl-details", presets.length ? "没有匹配的预设。" : "还没有保存的预设；在 LoRA 库挂载好 LoRA 后点击工具栏“存为预设”即可创建。")); }
+  }
   function render() {
+    if (viewMode === 'presets') { renderPresetWheel(); return; }
+    clearTimeout(hoverTimer);
     const sectors = Math.max(4, Math.min(10, Math.round(Number(appearance.sectors) || 6)));
     const matches = filtered(), total = Math.max(1, Math.ceil(matches.length / sectors));
     const slots = savedSlots();
@@ -932,6 +1621,7 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
   const prev = button("←", () => { page--; render(); }, "上一页轮盘");
   const next = button("→", () => { page++; render(); }, "下一页轮盘");
   const edit = button('编辑轮盘', () => {
+    creatingPreset = false;
     editing = !editing; pendingName = ''; page = 0;
     clearTimeout(queryTimer);
     dialog.classList.toggle('is-editing', editing);
@@ -940,12 +1630,18 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
     render();
   });
   const editActions = el('div', 'rl-edit-actions');
-  editActions.append(button('一键拆卸轮盘', () => { saveSlots(Array(10).fill(null)); }, '只清空轮盘扇区，不卸载已搭载的 LoRA'),
+  editActions.append(button('一键拆卸轮盘', () => {
+      if (viewMode === 'presets') savePresetLayout(Array(10).fill(null));
+      else saveSlots(Array(10).fill(null));
+    }, '只清空轮盘扇区，不卸载已搭载的 LoRA'),
     button('恢复默认', () => {
+      if (viewMode === 'presets') { savePresetLayout(null); return; }
       const next = { ...(getLayout() || {}) };
       delete next[layoutKey()]; setLayout(next); render();
     }));
-  const clearMounted = button("清空搭载", () => { commit([]); if (current && !editing) showInfo(current); });
+  const savePresetBtn = button("存为预设", openCreatePreset, "将当前已搭载的 LoRA 串保存为预设");
+  savePresetBtn.classList.add('rl-save-preset');
+  const clearMounted = button("清空搭载", () => { commit([]); if (viewMode === 'loras' && current && !editing) showInfo(current); });
   clearMounted.classList.add('rl-clear-mounted');
   const copyMounted = button("复制已搭载词", async () => {
     const activeNames = chosen().filter(item => item.enabled !== false).map(item => item.name);
@@ -970,10 +1666,10 @@ export async function openWheel({ getValue, setValue, getLayout = () => ({}), se
     }
   }, "一键复制全部已启用 LoRA 的触发词");
   copyMounted.classList.add('rl-copy-mounted');
-  toolbar.append(search, prev, pages, next, edit, editActions, copyMounted, clearMounted);
+  toolbar.append(search, prev, pages, next, edit, editActions, savePresetBtn, copyMounted, clearMounted);
   search.addEventListener("input", () => { page = 0; render(); });
   folder.addEventListener("change", () => { page = 0; pendingName = ''; setFolder(folder.value); render(); });
-  dialog.addEventListener("rl-appearance", () => { if (entries.length) render(); });
+  dialog.addEventListener("rl-appearance", () => { if (entries.length || viewMode === 'presets') render(); });
   try {
     chosen();
     const response = await fetcher("/radial-lora/catalog", { signal: controller.signal });

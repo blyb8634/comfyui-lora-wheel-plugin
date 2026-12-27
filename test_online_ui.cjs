@@ -46,6 +46,7 @@ const assert = require('node:assert/strict');
         return route.fulfill({ json: { name: 'a', blocks: [] } });
       }
       else if (url.endsWith('/triggers')) return route.fulfill({ json: { items: [] } });
+      else if (url.includes('/presets')) return route.fulfill({ json: { presets: [], slots: null } });
       else if (url.includes('/thumbnail?')) return route.fulfill(brokenCover ? { status: 422, json: { error: '封面图片损坏' } } : { contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/MXYAAAAASUVORK5CYII=', 'base64') });
       else if (url.endsWith('/translate')) {
         translationRequests.push(route.request().postDataJSON());
